@@ -1,0 +1,276 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Reproducible O3 throughput benchmarks for xxh32, LZ4 block, and LZ4 frame v1.6.4.
+
+use std::time::Instant;
+use rattle_lz4::{block, frame, xxh32};
+
+const BUF_LEN: usize = 65536;
+const COMP_CAP: usize = 70000;
+
+#[partial]
+#[unconfined]
+fn report_throughput(name: &str, bytes_total: u64, nanos: u128, ratio_pct_x10: u64, sink: u64) {
+    let mib_x10 = if nanos > 0 && nanos < 1_000_000_000_000_000 && bytes_total < 1_000_000_000_000 {
+        ((bytes_total as u128) * 10_000_000_000) / (nanos * 1_048_576)
+    } else {
+        0
+    };
+    if ratio_pct_x10 > 0 {
+        println!(
+            "{:<30} {:>7}.{} MiB/s   (ratio={:>4}.{}%, sink={})",
+            name,
+            mib_x10 / 10,
+            mib_x10 % 10,
+            ratio_pct_x10 / 10,
+            ratio_pct_x10 % 10,
+            sink & 0xff
+        );
+    } else {
+        println!(
+            "{:<30} {:>7}.{} MiB/s   (sink={})",
+            name,
+            mib_x10 / 10,
+            mib_x10 % 10,
+            sink & 0xff
+        );
+    }
+}
+
+#[partial]
+#[unconfined]
+fn bench_corpus(
+    bc_label: &str,
+    bd_label: &str,
+    fc_label: &str,
+    fd_label: &str,
+    src: &[u8; BUF_LEN],
+) {
+    let mut comp = [0u8; COMP_CAP];
+    let mut dec = [0u8; BUF_LEN];
+
+    let blk_clen = match block::compress(src, &mut comp) {
+        Ok(n) => n,
+        Err(_) => 0,
+    };
+    assert!(blk_clen > 0);
+    let blk_dlen = match block::decompress(&comp[0..blk_clen], &mut dec) {
+        Ok(n) => n,
+        Err(_) => 0,
+    };
+    assert!(blk_dlen == BUF_LEN);
+    let blk_ratio = ((blk_clen as u64) * 1000) / (BUF_LEN as u64);
+
+    // Block compress (warmup + timed)
+    {
+        let mut w_i: usize = 0;
+        while w_i < 20 {
+            let _ = block::compress(src, &mut comp);
+            w_i += 1;
+        }
+        let iters: u64 = 1500;
+        let mut sink: u64 = 0;
+        let t0 = Instant::now();
+        let mut n: u64 = 0;
+        while n < iters {
+            if let Ok(w) = block::compress(src, &mut comp) {
+                if w > 0 {
+                    sink = sink.wrapping_add(comp[w - 1] as u64).wrapping_add(w as u64);
+                }
+            }
+            n += 1;
+        }
+        report_throughput(bc_label, iters * (BUF_LEN as u64), t0.elapsed().as_nanos(), blk_ratio, sink);
+    }
+
+    // Block decompress (warmup + timed)
+    {
+        let mut w_i: usize = 0;
+        while w_i < 20 {
+            let _ = block::decompress(&comp[0..blk_clen], &mut dec);
+            w_i += 1;
+        }
+        let iters: u64 = 3000;
+        let mut sink: u64 = 0;
+        let t0 = Instant::now();
+        let mut n: u64 = 0;
+        while n < iters {
+            if let Ok(w) = block::decompress(&comp[0..blk_clen], &mut dec) {
+                if w > 0 {
+                    sink = sink.wrapping_add(dec[w - 1] as u64).wrapping_add(w as u64);
+                }
+            }
+            n += 1;
+        }
+        report_throughput(bd_label, iters * (BUF_LEN as u64), t0.elapsed().as_nanos(), 0, sink);
+    }
+
+    // Frame v1.6.4 compress + decompress (64 KiB independent blocks + content checksum)
+    let opts = frame::FrameOptions::default_options();
+    let frm_clen = match frame::compress_frame(src, &mut comp, &opts) {
+        Ok(n) => n,
+        Err(_) => 0,
+    };
+    assert!(frm_clen > 0);
+    let frm_dlen = match frame::decompress_frame(&comp[0..frm_clen], &mut dec) {
+        Ok(n) => n,
+        Err(_) => 0,
+    };
+    assert!(frm_dlen == BUF_LEN);
+    let frm_ratio = ((frm_clen as u64) * 1000) / (BUF_LEN as u64);
+
+    {
+        let mut w_i: usize = 0;
+        while w_i < 20 {
+            let _ = frame::compress_frame(src, &mut comp, &opts);
+            w_i += 1;
+        }
+        let iters: u64 = 1200;
+        let mut sink: u64 = 0;
+        let t0 = Instant::now();
+        let mut n: u64 = 0;
+        while n < iters {
+            if let Ok(w) = frame::compress_frame(src, &mut comp, &opts) {
+                if w > 0 {
+                    sink = sink.wrapping_add(comp[w - 1] as u64).wrapping_add(w as u64);
+                }
+            }
+            n += 1;
+        }
+        report_throughput(fc_label, iters * (BUF_LEN as u64), t0.elapsed().as_nanos(), frm_ratio, sink);
+    }
+
+    {
+        let mut w_i: usize = 0;
+        while w_i < 20 {
+            let _ = frame::decompress_frame(&comp[0..frm_clen], &mut dec);
+            w_i += 1;
+        }
+        let iters: u64 = 2000;
+        let mut sink: u64 = 0;
+        let t0 = Instant::now();
+        let mut n: u64 = 0;
+        while n < iters {
+            if let Ok(w) = frame::decompress_frame(&comp[0..frm_clen], &mut dec) {
+                if w > 0 {
+                    sink = sink.wrapping_add(dec[w - 1] as u64).wrapping_add(w as u64);
+                }
+            }
+            n += 1;
+        }
+        report_throughput(fd_label, iters * (BUF_LEN as u64), t0.elapsed().as_nanos(), 0, sink);
+    }
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    // Corpus 1: realistic semi-structured JSON/log text (~45% compression ratio)
+    let vocab: [&[u8]; 16] = [
+        b"\"timestamp\":\"2026-12-20T09:",
+        b"\"service\":\"rattle-lz4\",",
+        b"\"level\":\"INFO\",",
+        b"\"endpoint\":\"/v1/frames/",
+        b"\"status\":200,",
+        b"\"bytes_in\":",
+        b"\"bytes_out\":",
+        b"\"checksum\":\"0x",
+        b"\"region\":\"eu-west-1\",",
+        b"\"node\":\"worker-",
+        b"\"verified\":true,",
+        b"\"latency_us\":",
+        b"\"block_size\":\"64KiB\",",
+        b"\"trace\":\"",
+        b"\"msg\":\"ok\"",
+        b"}\n{",
+    ];
+    let hex = b"0123456789abcdef";
+    let mut text_buf = [0u8; BUF_LEN];
+    let mut st: u64 = 0x1234_5678_9ABC_DEF1;
+    let mut pos: usize = 0;
+    while pos < BUF_LEN {
+        st ^= st << 13;
+        st ^= st >> 7;
+        st ^= st << 17;
+        if (st & 3) == 0 {
+            // Emit pseudo-random hex ID (8 bytes) so lines are not identical repeats
+            let mut k: usize = 0;
+            while k < 8 && pos < BUF_LEN {
+                text_buf[pos] = hex[((st >> (k * 4)) & 0x0f) as usize];
+                pos += 1;
+                k += 1;
+            }
+        } else {
+            let word = vocab[((st >> 8) & 0x0f) as usize];
+            let mut k: usize = 0;
+            while k < word.len() && pos < BUF_LEN {
+                text_buf[pos] = word[k];
+                pos += 1;
+                k += 1;
+            }
+        }
+    }
+
+    // Corpus 2: repetitive / RLE-heavy
+    let mut rep_buf = [0u8; BUF_LEN];
+    let mut i: usize = 0;
+    while i < BUF_LEN {
+        rep_buf[i] = if (i / 256) % 2 == 0 {
+            b'A'
+        } else {
+            b"RATTLE-LZ4-"[i % 11]
+        };
+        i += 1;
+    }
+
+    // Corpus 3: high-entropy binary (xorshift64)
+    let mut bin_buf = [0u8; BUF_LEN];
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+    i = 0;
+    while i < BUF_LEN {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        bin_buf[i] = (x & 0xff) as u8;
+        i += 1;
+    }
+
+    println!("=== rattle-lz4 O3 benchmarks (64 KiB buffers, single-threaded) ===");
+
+    // XXH32 throughput
+    {
+        let iters: u64 = 4000;
+        let mut sink: u64 = 0;
+        let t0 = Instant::now();
+        let mut n: u64 = 0;
+        while n < iters {
+            let h = xxh32::xxh32(&bin_buf, (n & 0xffff_ffff) as u32);
+            sink = sink.wrapping_add(h as u64);
+            n += 1;
+        }
+        report_throughput("xxh32            [64 KiB]", iters * (BUF_LEN as u64), t0.elapsed().as_nanos(), 0, sink);
+    }
+
+    bench_corpus(
+        "block_compress   [text]",
+        "block_decompress [text]",
+        "frame_compress   [text]",
+        "frame_decompress [text]",
+        &text_buf,
+    );
+    bench_corpus(
+        "block_compress   [repetitive]",
+        "block_decompress [repetitive]",
+        "frame_compress   [repetitive]",
+        "frame_decompress [repetitive]",
+        &rep_buf,
+    );
+    bench_corpus(
+        "block_compress   [binary]",
+        "block_decompress [binary]",
+        "frame_compress   [binary]",
+        "frame_decompress [binary]",
+        &bin_buf,
+    );
+}
