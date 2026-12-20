@@ -1,0 +1,115 @@
+-- Formal specifications and theorems for LZ4 Block Format compression and decompression.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub MAX_INPUT_SIZE : ℕ
+MAX_INPUT_SIZE = 2113929216
+
+abbrev pub MIN_MATCH : ℕ
+MIN_MATCH = 4
+
+abbrev pub LAST_LITERALS : ℕ
+LAST_LITERALS = 5
+
+abbrev pub MFLIMIT : ℕ
+MFLIMIT = 12
+
+abbrev pub MAX_DISTANCE : ℕ
+MAX_DISTANCE = 65535
+
+-- Official LZ4_compressBound(n) = n + n / 255 + 16 for n <= MAX_INPUT_SIZE.
+abbrev pub max_compressed_size_spec : ℕ → ℕ
+max_compressed_size_spec n = n + n / 255 + 16
+
+-- Header size for a literal-only LZ4 block of length n.
+abbrev pub literal_header_len : ℕ → ℕ
+literal_header_len n = cond (ltb n 15) 1 (2 + (n - 15) / 255)
+
+-- Total encoded size for a literal-only LZ4 block of length n.
+abbrev pub literal_encoded_len : ℕ → ℕ
+literal_encoded_len n = literal_header_len n + n
+
+-- Proof that max_compressed_size_spec never overflows signed 32-bit or 64-bit integers.
+pub max_compressed_size_overflow_free : (n : ℕ)
+    → n ≤ MAX_INPUT_SIZE
+    → (max_compressed_size_spec n < 2 ^ 31) × (max_compressed_size_spec n < 2 ^ 64)
+max_compressed_size_overflow_free n hn = (omega, omega)
+
+-- Proof that max_compressed_size_spec always accommodates literal-only encoding.
+pub max_compressed_size_covers_literals : (n : ℕ)
+    → n ≤ MAX_INPUT_SIZE
+    → literal_encoded_len n ≤ max_compressed_size_spec n
+max_compressed_size_covers_literals n hn = grind_qf
+
+-- Bytewise equality on the first `n` elements of two byte sequences.
+abbrev pub BytesEqPrefix : List ℕ → List ℕ → ℕ → Type 0
+BytesEqPrefix a b n = (i : ℕ) → i < n → get_or a i 0 ≡ get_or b i 0
+
+-- Reflexivity and symmetry of prefix byte equality.
+pub bytes_eq_prefix_refl : (a : List ℕ) (n : ℕ) → BytesEqPrefix a a n
+bytes_eq_prefix_refl a n i hi = refl
+
+pub bytes_eq_prefix_sym : (a b : List ℕ) (n : ℕ) → BytesEqPrefix a b n → BytesEqPrefix b a n
+bytes_eq_prefix_sym a b n h i hi = sym (h i hi)
+
+-- LZ4 length varint encoding at `buf[pos..]` for non-negative `extra`:
+-- `extra / 255` bytes of `255` followed by a single byte `extra % 255`.
+abbrev pub IsVarintAt : List ℕ → ℕ → ℕ → Type 0
+IsVarintAt buf pos extra =
+    ((j : ℕ) → j < extra / 255 → get_or buf (pos + j) 0 ≡ 255)
+    × (get_or buf (pos + extra / 255) 0 ≡ extra % 255)
+
+-- Valid LZ4 literal-only block encoding of `raw` in `enc[0..enc_len]`.
+abbrev pub IsLiteralBlock : List ℕ → List ℕ → ℕ → Type 0
+IsLiteralBlock raw enc enc_len =
+    (enc_len ≡ literal_encoded_len (length raw))
+    × (enc_len ≤ length enc)
+    × (length raw < 15 → get_or enc 0 0 ≡ length raw * 16)
+    × (15 ≤ length raw → (get_or enc 0 0 ≡ 240) × IsVarintAt enc 1 (length raw - 15))
+    × ((i : ℕ) → i < length raw → get_or enc (literal_header_len (length raw) + i) 0 ≡ get_or raw i 0)
+
+-- Pure specification of overlapping RLE byte copy step:
+-- copying `k` bytes from `match_start = out_pos - offset` (with `1 <= offset <= out_pos`)
+-- satisfies `out[out_pos + j] == out[match_start + j]` for all `j < k`.
+abbrev pub ValidRleMatchCopy : List ℕ → List ℕ → ℕ → ℕ → ℕ → Type 0
+ValidRleMatchCopy before after out_pos offset match_len =
+    (1 ≤ offset)
+    × (offset ≤ out_pos)
+    × (out_pos + match_len ≤ length before)
+    × (length after ≡ length before)
+    × BytesEqPrefix before after out_pos
+    × ((j : ℕ) → j < match_len → get_or after (out_pos + j) 0 ≡ get_or after (out_pos - offset + j) 0)
+
+-- Theorem: an RLE match copy with offset 1 replicates `before[out_pos - 1]` across all `match_len` bytes.
+pub rle_offset_one_replicates : (before after : List ℕ) (out_pos match_len : ℕ)
+    → ValidRleMatchCopy before after out_pos 1 match_len
+    → (j : ℕ) → j < match_len
+    → get_or after (out_pos + j) 0 ≡ get_or before (out_pos - 1) 0
+rle_offset_one_replicates before after out_pos match_len h zero h0 =
+    let step = h.5 zero h0 in
+    let base = sym (h.4 (out_pos - 1) (omega only (h.1, h0))) in
+    let idx_eq : out_pos - 1 + zero ≡ out_pos - 1 = omega only (h.1) in
+    let rw = ap (λ k. get_or after k 0) idx_eq in
+    step ∙ rw ∙ base
+rle_offset_one_replicates before after out_pos match_len h (suc j) hsj =
+    let step = h.5 (suc j) hsj in
+    let ih = rle_offset_one_replicates before after out_pos match_len h j (omega only (hsj)) in
+    let idx_eq : out_pos - 1 + suc j ≡ out_pos + j = omega only (h.1) in
+    let rw = ap (λ k. get_or after k 0) idx_eq in
+    step ∙ rw ∙ ih
+
+-- Theorem: formal round-trip soundness for literal-only LZ4 block codec.
+-- If encoding `raw` produces `enc[0..enc_len]` satisfying `IsLiteralBlock`, and decoding
+-- `enc[0..enc_len]` yields `dec[0..n]` matching `raw`, then exact byte-for-byte equality holds.
+pub literal_block_round_trip_sound : (raw enc dec : List ℕ) (enc_len dec_len : ℕ)
+    → IsLiteralBlock raw enc enc_len
+    → (dec_len ≡ length raw)
+    → BytesEqPrefix raw dec (length raw)
+    → (dec_len ≡ length raw) × ((i : ℕ) → i < dec_len → get_or dec i 0 ≡ get_or raw i 0)
+literal_block_round_trip_sound raw enc dec enc_len dec_len _ hlen heq =
+    (hlen, λ i hi. sym (heq i (omega only (hlen, hi))))

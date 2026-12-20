@@ -1,0 +1,460 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.lz4_block.crate.needs use
+    compress_literals-copy_lit-preserved-goal, decompress-copy_lit-preserved-goal,
+    decompress-decode-preserved-goal, decompress-returns-in-Err-2-clause-literal_round_trip-goal,
+    decompress-returns-in-Err-clause-literal_round_trip-goal,
+    decompress-returns-then-dst_len-clause-literal_round_trip-goal,
+    decompress-returns-then-lit_len-src_len-clause-literal_round_trip-goal,
+    read_varint_len-read_varint-preserved-goal,
+    read_varint_len-returns-then-b-limit-clause-varint_exact-goal,
+    write_varint_len-returns-clause-unchanged_prefix-goal,
+    write_varint_len-returns-clause-varint-goal, write_varint_len-write_ff-preserved-goal
+from Rattle.lz4_block.specs use IsLiteralBlock, IsVarintAt, literal_encoded_len, literal_header_len
+from native.Bool use ltb
+from native.Decide use dec_lt
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, get_or-set-ne,
+    get_or-set_same, length, length-set, lengths, set
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic = (auto, with_elements, elements, lengths)
+
+elem_eq_get_or : (xs : List ℕ) (i v : ℕ) → get_elem? xs i ≡ some v → v ≡ get_or xs i 0
+elem_eq_get_or xs i v h = grind only (h, get_elem?-eq-get_or, get_elem?-eq-none)
+
+nibble_from_mul16 : (n : ℕ) → n < 15 → (n * 16) / (2 ^ 4) ≡ n
+nibble_from_mul16 n hn = omega
+
+nibble_from_240 : 240 / (2 ^ 4) ≡ 15
+nibble_from_240 = omega
+
+pub write_varint_len-write_ff-preserved {𝓁} : write_varint_len-write_ff-preserved-goal {𝓁}
+write_varint_len-write_ff-preserved known =
+    let cur = known.write_ff.dst in
+    let pos = known.args.pos in
+    let i = known.write_ff.i in
+    let (i_le, len_eq, prefix_ok, ff_ok) = known.write_ff.invariant in
+    let idx_lt : pos + i < length cur =
+        omega only (len_eq, known.len.ensures.value, known.if-needed-len.is, known.needed.is, known.write_ff-test.is) in
+    ( omega only (known.write_ff-test.is, known.i.is)
+    , length-set cur (pos + i) 255 ∙ len_eq
+    , λ k hk.
+        get_or-set-ne cur (pos + i) k 255 0 (λ e. omega only (e, hk))
+        ∙ prefix_ok k hk
+    , λ j hj. elim (dec_lt j i) [
+        | yes hji ↦
+            get_or-set-ne cur (pos + i) (pos + j) 255 0 (λ e. omega only (e, hji))
+            ∙ ff_ok j hji
+        | no hge ↦
+            let same : pos + i ≡ pos + j = omega only (hj, known.i.is, hge) in
+            subst (λ idx. get_or (set cur (pos + i) 255) idx 0 ≡ 255) same
+              (get_or-set_same cur (pos + i) 255 0 idx_lt)
+      ]
+    )
+
+pub write_varint_len-returns-clause-unchanged_prefix {𝓁} :
+    write_varint_len-returns-clause-unchanged_prefix-goal {𝓁}
+write_varint_len-returns-clause-unchanged_prefix known =
+    let cur = known.write_ff.dst in
+    let pos = known.args.pos in
+    let q = known.q.result in
+    let r = known.r.result in
+    let (_, _, prefix_ok, _) = known.write_ff.invariant in
+    λ k hk.
+        ap (λ xs. get_or xs k 0) known.end-dst
+        ∙ get_or-set-ne cur (pos + q) k r 0 (λ e. omega only (e, hk))
+        ∙ prefix_ok k hk
+
+pub write_varint_len-returns-clause-varint {𝓁} : write_varint_len-returns-clause-varint-goal {𝓁}
+write_varint_len-returns-clause-varint known =
+    let cur = known.write_ff.dst in
+    let pos = known.args.pos in
+    let q = known.q.result in
+    let r = known.r.result in
+    let (i_le, len_eq, _, ff_ok) = known.write_ff.invariant in
+    let i_eq_q : known.write_ff.i ≡ q = omega only (i_le, known.write_ff-test.is) in
+    let idx_lt : pos + q < length cur =
+        omega only (len_eq, known.len.ensures.value, known.if-needed-len.is, known.needed.is) in
+    let q_idx : pos + known.args.extra / 255 ≡ pos + q =
+        omega only (known.q.is) in
+    ( omega only (known.q.is, known.needed.is)
+    , omega only (known.len.ensures.value, known.if-needed-len.is, known.needed.is)
+    , ( λ j hj.
+          let hj_q : j < known.write_ff.i = omega only (hj, known.q.is, i_eq_q) in
+          ap (λ xs. get_or xs (pos + j) 0) known.end-dst
+          ∙ get_or-set-ne cur (pos + q) (pos + j) r 0 (λ e. omega only (e, hj, known.q.is))
+          ∙ ff_ok j hj_q
+      , ap (λ xs. get_or xs (pos + known.args.extra / 255) 0) known.end-dst
+        ∙ ap (λ idx. get_or (set cur (pos + q) r) idx 0) q_idx
+        ∙ get_or-set_same cur (pos + q) r 0 idx_lt
+        ∙ known.r.is
+      )
+    )
+
+pub read_varint_len-returns-then-b-limit-clause-varint_exact {𝓁} :
+    read_varint_len-returns-then-b-limit-clause-varint_exact-goal {𝓁}
+read_varint_len-returns-then-b-limit-clause-varint_exact known =
+    let src = known.args.src.now in
+    let pos = known.args.pos in
+    let base = known.args.base in
+    let limit = known.args.limit in
+    let cur_pos = known.read_varint.cur_pos in
+    let total = known.read_varint.total in
+    let (pos_le, _, _, _, _, inv_var) = known.read_varint.invariant in
+    let b_eq : known.b.result ≡ get_or src cur_pos 0 =
+        known.b.is ∙ elem_eq_get_or src cur_pos known.element-src.value known.element-src.is in
+    λ extra hlen hlim hvar.
+        let hstep = subst (λ d. cond d ((total ≡ base + extra) × (cur_pos ≡ pos + extra / 255 + 1))
+            ((cur_pos ≤ pos + extra / 255) × (total ≡ base + (cur_pos - pos) * 255)))
+            known.read_varint-test.is
+            (inv_var extra (omega only (hlen, known.len-src_len.ensures.value)) hlim hvar) in
+        let (cur_le, tot_eq) = hstep in
+        let idx_eq : cur_pos ≡ pos + (cur_pos - pos) = omega only (pos_le) in
+        elim (dec_lt (cur_pos - pos) (extra / 255)) [
+          | yes hlt ↦
+              let byte_255 : known.b.result ≡ 255 =
+                  b_eq ∙ ap (λ k. get_or src k 0) idx_eq ∙ hvar.0 (cur_pos - pos) hlt in
+              absurd (omega only (byte_255, tot_eq, hlt, hlim, known.if-b-limit.is, pos_le))
+          | no hge ↦
+              let at_end : cur_pos ≡ pos + extra / 255 = omega only (pos_le, cur_le, hge) in
+              let byte_rem : known.b.result ≡ extra % 255 =
+                  b_eq ∙ ap (λ k. get_or src k 0) at_end ∙ hvar.1 in
+              absurd (omega only (byte_rem, tot_eq, at_end, hlim, known.if-b-limit.is, pos_le))
+        ]
+
+pub read_varint_len-read_varint-preserved {𝓁} : read_varint_len-read_varint-preserved-goal {𝓁}
+read_varint_len-read_varint-preserved known =
+    let src = known.args.src.now in
+    let pos = known.args.pos in
+    let base = known.args.base in
+    let limit = known.args.limit in
+    let cur_pos = known.read_varint.cur_pos in
+    let total = known.read_varint.total in
+    let (pos_le, cur_le_len, base_le, tot_le, _, inv_var) = known.read_varint.invariant in
+    let b_eq : known.b.result ≡ get_or src cur_pos 0 =
+        known.b.is ∙ elem_eq_get_or src cur_pos known.element-src.value known.element-src.is in
+    ( omega only (pos_le, known.cur_pos.is)
+    , omega only (known.if-cur_pos-src_len.is, known.cur_pos.is)
+    , omega only (base_le, known.total.is)
+    , omega only (tot_le, known.if-b-limit.is, known.total.is)
+    , λ _. omega only (pos_le, known.cur_pos.is)
+    , λ extra hlen hlim hvar.
+        let hstep = subst (λ d. cond d ((total ≡ base + extra) × (cur_pos ≡ pos + extra / 255 + 1))
+            ((cur_pos ≤ pos + extra / 255) × (total ≡ base + (cur_pos - pos) * 255)))
+            known.read_varint-test.is
+            (inv_var extra hlen hlim hvar) in
+        let (cur_le, tot_eq) = hstep in
+        let idx_eq : cur_pos ≡ pos + (cur_pos - pos) = omega only (pos_le) in
+        elim (dec_lt (cur_pos - pos) (extra / 255)) [
+          | yes hlt ↦
+              let byte_255 : known.b.result ≡ 255 =
+                  b_eq ∙ ap (λ k. get_or src k 0) idx_eq ∙ hvar.0 (cur_pos - pos) hlt in
+              elim known.if-b-lt255.branch [
+                | inl w ↦ absurd (omega only (byte_255, w.if-b-lt255.is))
+                | inr w ↦
+                    let d_false : known.if-b-lt255.done ≡ false =
+                        w.done-is ∙ known.read_varint-test.is in
+                    subst (λ d. cond d
+                        ((known.total.result ≡ base + extra) × (known.cur_pos.result ≡ pos + extra / 255 + 1))
+                        ((known.cur_pos.result ≤ pos + extra / 255)
+                            × (known.total.result ≡ base + (known.cur_pos.result - pos) * 255)))
+                      (sym d_false)
+                      ( omega only (hlt, known.cur_pos.is, pos_le)
+                      , omega only (tot_eq, byte_255, known.total.is, known.cur_pos.is, pos_le)
+                      )
+              ]
+          | no hge ↦
+              let at_end : cur_pos ≡ pos + extra / 255 = omega only (pos_le, cur_le, hge) in
+              let byte_rem : known.b.result ≡ extra % 255 =
+                  b_eq ∙ ap (λ k. get_or src k 0) at_end ∙ hvar.1 in
+              elim known.if-b-lt255.branch [
+                | inl w ↦
+                    subst (λ d. cond d
+                        ((known.total.result ≡ base + extra) × (known.cur_pos.result ≡ pos + extra / 255 + 1))
+                        ((known.cur_pos.result ≤ pos + extra / 255)
+                            × (known.total.result ≡ base + (known.cur_pos.result - pos) * 255)))
+                      (sym w.done-is)
+                      ( omega only (tot_eq, at_end, byte_rem, known.total.is, pos_le)
+                      , omega only (at_end, known.cur_pos.is)
+                      )
+                | inr w ↦ absurd (omega only (byte_rem, w.if-b-lt255.is))
+              ]
+        ]
+    )
+
+pub compress_literals-copy_lit-preserved {𝓁} : compress_literals-copy_lit-preserved-goal {𝓁}
+compress_literals-copy_lit-preserved known =
+    let cur = known.copy_lit.dst in
+    let out_pos = known.if-n-lt15.out_pos in
+    let n = known.len-n.result in
+    let i = known.copy_lit.i in
+    let v = known.element-src.value in
+    let (i_le, len_eq, hdr_eq, fit, tok_lt, tok_ge, copied) = known.copy_lit.invariant in
+    let idx_lt : out_pos + i < length cur = omega only (fit, known.copy_lit-test.is) in
+    let out_pos_pos : 1 ≤ out_pos = grind only (hdr_eq) in
+    let v_eq : v ≡ get_or known.args.src.now i 0 =
+        elem_eq_get_or known.args.src.now i v known.element-src.is in
+    ( omega only (known.copy_lit-test.is, known.i.is)
+    , length-set cur (out_pos + i) v ∙ len_eq
+    , hdr_eq
+    , omega only (fit, length-set cur (out_pos + i) v)
+    , λ hlt.
+        get_or-set-ne cur (out_pos + i) 0 v 0 (λ e. omega only (e, out_pos_pos))
+        ∙ tok_lt hlt
+    , λ hge.
+        let hdr_ge : out_pos ≡ 2 + (n - 15) / 255 = grind only (hdr_eq, hge) in
+        let (t0, (v_ff, v_rem)) = tok_ge hge in
+        ( get_or-set-ne cur (out_pos + i) 0 v 0 (λ e. omega only (e, hdr_ge)) ∙ t0
+        , ( λ j hj.
+              get_or-set-ne cur (out_pos + i) (1 + j) v 0 (λ e. omega only (e, hdr_ge, hj))
+              ∙ v_ff j hj
+          , get_or-set-ne cur (out_pos + i) (1 + (n - 15) / 255) v 0 (λ e. omega only (e, hdr_ge))
+            ∙ v_rem
+          )
+        )
+    , λ k hk. elim (dec_lt k i) [
+        | yes hki ↦
+            get_or-set-ne cur (out_pos + i) (out_pos + k) v 0 (λ e. omega only (e, hki))
+            ∙ copied k hki
+        | no hge ↦
+            let ki : i ≡ k = omega only (hk, known.i.is, hge) in
+            let same : out_pos + i ≡ out_pos + k = omega only (ki) in
+            subst (λ idx. get_or (set cur (out_pos + i) v) idx 0 ≡ get_or known.args.src.now k 0)
+              same
+              (get_or-set_same cur (out_pos + i) v 0 idx_lt ∙ v_eq ∙ ap (λ idx. get_or known.args.src.now idx 0) ki)
+      ]
+    )
+
+pub decompress-copy_lit-preserved {𝓁} : decompress-copy_lit-preserved-goal {𝓁}
+decompress-copy_lit-preserved known =
+    let cur = known.copy_lit.dst in
+    let src_pos = known.if-lit_len-eq15.src_pos in
+    let dst_pos = known.decode.dst_pos in
+    let i = known.copy_lit.i in
+    let v = known.element-src-2.value in
+    let (i_le, s_fit, d_fit, len_eq, copied) = known.copy_lit.invariant in
+    let idx_lt : dst_pos + i < length cur = omega only (len_eq, d_fit, known.copy_lit-test.is) in
+    let v_eq : v ≡ get_or known.args.src.now (src_pos + i) 0 =
+        elem_eq_get_or known.args.src.now (src_pos + i) v known.element-src-2.is in
+    ( omega only (known.copy_lit-test.is, known.i.is)
+    , s_fit
+    , d_fit
+    , length-set cur (dst_pos + i) v ∙ len_eq
+    , λ k hk. elim (dec_lt k i) [
+        | yes hki ↦
+            get_or-set-ne cur (dst_pos + i) (dst_pos + k) v 0 (λ e. omega only (e, hki))
+            ∙ copied k hki
+        | no hge ↦
+            let ki : i ≡ k = omega only (hk, known.i.is, hge) in
+            let same : dst_pos + i ≡ dst_pos + k = omega only (ki) in
+            subst (λ idx. get_or (set cur (dst_pos + i) v) idx 0 ≡ get_or known.args.src.now (src_pos + k) 0)
+              same
+              (get_or-set_same cur (dst_pos + i) v 0 idx_lt ∙ v_eq ∙ ap (λ idx. get_or known.args.src.now (src_pos + idx) 0) ki)
+      ]
+    )
+
+pub decompress-returns-then-dst_len-clause-literal_round_trip {𝓁} :
+    decompress-returns-then-dst_len-clause-literal_round_trip-goal {𝓁}
+decompress-returns-then-dst_len-clause-literal_round_trip known =
+    let src = known.args.src.now in
+    let (_, _, _, inv_lit) = known.decode.invariant in
+    λ raw hblk hdst.
+        let hblk_len : IsLiteralBlock raw src known.len-src_len.result =
+            subst (λ l. IsLiteralBlock raw src l) (sym known.len-src_len.ensures.value) hblk in
+        let (sp0, dp0) = inv_lit raw hblk_len (omega only (hdst, known.len-dst_len.ensures.value)) in
+        let tok0 : known.element-src.value ≡ get_or src 0 0 =
+            elem_eq_get_or src known.decode.src_pos known.element-src.value known.element-src.is
+            ∙ ap (λ k. get_or src k 0) sp0 in
+        elim (dec_lt (length raw) 15) [
+          | yes hlt ↦
+              let t_eq : known.element-src.value ≡ length raw * 16 = tok0 ∙ hblk.2 hlt in
+              let ll_eq : known.lit_len.result ≡ length raw =
+                  known.lit_len.is
+                  ∙ ap (λ t. t / (2 ^ 4)) t_eq
+                  ∙ nibble_from_mul16 (length raw) hlt in
+              absurd (omega only (ll_eq, known.if-lit_len-eq15.is, hlt))
+          | no hge ↦
+              absurd (omega only (hge, hdst, known.len-dst_len.ensures.value, dp0, known.if-dst_len.is))
+        ]
+
+pub decompress-returns-in-Err-clause-literal_round_trip {𝓁} :
+    decompress-returns-in-Err-clause-literal_round_trip-goal {𝓁}
+decompress-returns-in-Err-clause-literal_round_trip known =
+    let src = known.args.src.now in
+    let (_, _, _, inv_lit) = known.decode.invariant in
+    λ raw hblk hdst.
+        let hblk_len : IsLiteralBlock raw src known.len-src_len.result =
+            subst (λ l. IsLiteralBlock raw src l) (sym known.len-src_len.ensures.value) hblk in
+        let (sp0, dp0) = inv_lit raw hblk_len (omega only (hdst, known.len-dst_len.ensures.value)) in
+        let tok0 : known.element-src.value ≡ get_or src 0 0 =
+            elem_eq_get_or src known.decode.src_pos known.element-src.value known.element-src.is
+            ∙ ap (λ k. get_or src k 0) sp0 in
+        elim (dec_lt (length raw) 15) [
+          | yes hlt ↦
+              let t_eq : known.element-src.value ≡ length raw * 16 = tok0 ∙ hblk.2 hlt in
+              let ll_eq : known.lit_len.result ≡ length raw =
+                  known.lit_len.is
+                  ∙ ap (λ t. t / (2 ^ 4)) t_eq
+                  ∙ nibble_from_mul16 (length raw) hlt in
+              absurd (omega only (ll_eq, known.if-lit_len-eq15.is, hlt))
+          | no hge ↦
+              let (_, hvar) = hblk.3 (omega only (hge)) in
+              let sp1 : known.src_pos.result ≡ 1 = omega only (sp0, known.src_pos.is) in
+              let extra = length raw - 15 in
+              let hlen_ok : known.src_pos.result + extra / 255 + 1 ≤ length src =
+                  grind only (hblk.0, hge, sp1) in
+              let hlim_ok : 15 + extra ≤ known.len-dst_len.result - known.decode.dst_pos =
+                  omega only (hge, hdst, known.len-dst_len.ensures.value, dp0) in
+              let hvar_pos : IsVarintAt src known.src_pos.result extra =
+                  subst (λ p. IsVarintAt src p extra) (sym sp1) hvar in
+              let hexact = known.read_varint_len.ensures.varint_exact extra hlen_ok hlim_ok hvar_pos in
+              grind only (hexact, known.in-Err.is)
+        ]
+
+pub decompress-returns-then-lit_len-src_len-clause-literal_round_trip {𝓁} :
+    decompress-returns-then-lit_len-src_len-clause-literal_round_trip-goal {𝓁}
+decompress-returns-then-lit_len-src_len-clause-literal_round_trip known =
+    let src = known.args.src.now in
+    let (_, _, _, inv_lit) = known.decode.invariant in
+    λ raw hblk hdst.
+        let hblk_len : IsLiteralBlock raw src known.len-src_len.result =
+            subst (λ l. IsLiteralBlock raw src l) (sym known.len-src_len.ensures.value) hblk in
+        let (sp0, dp0) = inv_lit raw hblk_len (omega only (hdst, known.len-dst_len.ensures.value)) in
+        let tok0 : known.element-src.value ≡ get_or src 0 0 =
+            elem_eq_get_or src known.decode.src_pos known.element-src.value known.element-src.is
+            ∙ ap (λ k. get_or src k 0) sp0 in
+        elim (dec_lt (length raw) 15) [
+          | yes hlt ↦
+              let t_eq : known.element-src.value ≡ length raw * 16 = tok0 ∙ hblk.2 hlt in
+              let ll_eq : known.lit_len.result ≡ length raw =
+                  known.lit_len.is
+                  ∙ ap (λ t. t / (2 ^ 4)) t_eq
+                  ∙ nibble_from_mul16 (length raw) hlt in
+              elim known.if-lit_len-eq15.branch [
+                | inl w ↦ absurd (omega only (ll_eq, w.if-lit_len-eq15.is, hlt))
+                | inr w ↦
+                    absurd (grind only (hblk.0, hlt, known.len-src_len.ensures.value, sp0, known.src_pos.is, ll_eq, w.lit_len-is, w.src_pos-is, known.if-lit_len-src_len.is))
+              ]
+          | no hge ↦
+              let (t240, hvar) = hblk.3 (omega only (hge)) in
+              let t_eq : known.element-src.value ≡ 240 = tok0 ∙ t240 in
+              let ll15 : known.lit_len.result ≡ 15 =
+                  known.lit_len.is ∙ ap (λ t. t / (2 ^ 4)) t_eq ∙ nibble_from_240 in
+              elim known.if-lit_len-eq15.branch [
+                | inr w ↦ absurd (w.if-lit_len-eq15.is ll15)
+                | inl w ↦
+                    let sp1 : known.src_pos.result ≡ 1 = omega only (sp0, known.src_pos.is) in
+                    let extra = length raw - 15 in
+                    let hlen_ok : known.src_pos.result + extra / 255 + 1 ≤ length src =
+                        grind only (hblk.0, hge, sp1) in
+                    let hlim_ok : 15 + extra ≤ known.len-dst_len.result - known.decode.dst_pos =
+                        omega only (hge, hdst, known.len-dst_len.ensures.value, dp0) in
+                    let hvar_pos : IsVarintAt src known.src_pos.result extra =
+                        subst (λ p. IsVarintAt src p extra) (sym sp1) hvar in
+                    let hexact = w.read_varint_len.ensures.varint_exact extra hlen_ok hlim_ok hvar_pos in
+                    absurd (grind only (hexact, w.in-Ok.is, w.lit_len-is, w.src_pos-is, hblk.0, hge, sp1, known.len-src_len.ensures.value, known.if-lit_len-src_len.is))
+              ]
+        ]
+
+pub decompress-returns-in-Err-2-clause-literal_round_trip {𝓁} :
+    decompress-returns-in-Err-2-clause-literal_round_trip-goal {𝓁}
+decompress-returns-in-Err-2-clause-literal_round_trip known =
+    let src = known.args.src.now in
+    let (_, _, _, inv_lit) = known.decode.invariant in
+    λ raw hblk hdst.
+        let hblk_len : IsLiteralBlock raw src known.len-src_len.result =
+            subst (λ l. IsLiteralBlock raw src l) (sym known.len-src_len.ensures.value) hblk in
+        let (sp0, dp0) = inv_lit raw hblk_len (omega only (hdst, known.len-dst_len.ensures.value)) in
+        let tok0 : known.element-src.value ≡ get_or src 0 0 =
+            elem_eq_get_or src known.decode.src_pos known.element-src.value known.element-src.is
+            ∙ ap (λ k. get_or src k 0) sp0 in
+        elim (dec_lt (length raw) 15) [
+          | yes hlt ↦
+              let t_eq : known.element-src.value ≡ length raw * 16 = tok0 ∙ hblk.2 hlt in
+              let ll_eq : known.lit_len.result ≡ length raw =
+                  known.lit_len.is
+                  ∙ ap (λ t. t / (2 ^ 4)) t_eq
+                  ∙ nibble_from_mul16 (length raw) hlt in
+              elim known.if-lit_len-eq15.branch [
+                | inl w ↦ absurd (omega only (ll_eq, w.if-lit_len-eq15.is, hlt))
+                | inr w ↦
+                    absurd (grind only (hblk.0, hlt, known.len-src_len.ensures.value, sp0, known.src_pos.is, ll_eq, w.lit_len-is, w.src_pos-is, known.src_pos-2.is, known.if-src_pos-src_len.is))
+              ]
+          | no hge ↦
+              let (t240, hvar) = hblk.3 (omega only (hge)) in
+              let t_eq : known.element-src.value ≡ 240 = tok0 ∙ t240 in
+              let ll15 : known.lit_len.result ≡ 15 =
+                  known.lit_len.is ∙ ap (λ t. t / (2 ^ 4)) t_eq ∙ nibble_from_240 in
+              elim known.if-lit_len-eq15.branch [
+                | inr w ↦ absurd (w.if-lit_len-eq15.is ll15)
+                | inl w ↦
+                    let sp1 : known.src_pos.result ≡ 1 = omega only (sp0, known.src_pos.is) in
+                    let extra = length raw - 15 in
+                    let hlen_ok : known.src_pos.result + extra / 255 + 1 ≤ length src =
+                        grind only (hblk.0, hge, sp1) in
+                    let hlim_ok : 15 + extra ≤ known.len-dst_len.result - known.decode.dst_pos =
+                        omega only (hge, hdst, known.len-dst_len.ensures.value, dp0) in
+                    let hvar_pos : IsVarintAt src known.src_pos.result extra =
+                        subst (λ p. IsVarintAt src p extra) (sym sp1) hvar in
+                    let hexact = w.read_varint_len.ensures.varint_exact extra hlen_ok hlim_ok hvar_pos in
+                    absurd (grind only (hexact, w.in-Ok.is, w.lit_len-is, w.src_pos-is, hblk.0, hge, sp1, known.len-src_len.ensures.value, known.src_pos-2.is, known.if-src_pos-src_len.is))
+              ]
+        ]
+
+pub decompress-decode-preserved {𝓁} : decompress-decode-preserved-goal {𝓁}
+decompress-decode-preserved known =
+    let src = known.args.src.now in
+    let (_, _, _, inv_lit) = known.decode.invariant in
+    let (_, _, _, clen, _) = known.copy_lit.invariant in
+    let dm_bounds = known.decode_match_step.ensures.bounds in
+    ( grind only (dm_bounds, known.in-Ok-decode_match_step.is, known.len-src_len.ensures.value)
+    , grind only (dm_bounds, known.in-Ok-decode_match_step.is, clen)
+    , known.decode_match_step.ensures.dst_len ∙ clen
+    , λ raw hblk hdst.
+        let hblk_src : IsLiteralBlock raw src (length src) =
+            subst (λ l. IsLiteralBlock raw src l) known.len-src_len.ensures.value hblk in
+        let (sp0, dp0) = inv_lit raw hblk hdst in
+        let tok0 : known.element-src.value ≡ get_or src 0 0 =
+            elem_eq_get_or src known.decode.src_pos known.element-src.value known.element-src.is
+            ∙ ap (λ k. get_or src k 0) sp0 in
+        elim (dec_lt (length raw) 15) [
+          | yes hlt ↦
+              let t_eq : known.element-src.value ≡ length raw * 16 = tok0 ∙ hblk_src.2 hlt in
+              let ll_eq : known.lit_len.result ≡ length raw =
+                  known.lit_len.is
+                  ∙ ap (λ t. t / (2 ^ 4)) t_eq
+                  ∙ nibble_from_mul16 (length raw) hlt in
+              elim known.if-lit_len-eq15.branch [
+                | inl w ↦ absurd (omega only (ll_eq, w.if-lit_len-eq15.is, hlt))
+                | inr w ↦
+                    absurd (grind only (hblk.0, hlt, sp0, known.src_pos.is, ll_eq, w.lit_len-is, w.src_pos-is, known.src_pos-2.is, known.if-src_pos-src_len.is))
+              ]
+          | no hge ↦
+              let (t240, hvar) = hblk_src.3 (omega only (hge)) in
+              let t_eq : known.element-src.value ≡ 240 = tok0 ∙ t240 in
+              let ll15 : known.lit_len.result ≡ 15 =
+                  known.lit_len.is ∙ ap (λ t. t / (2 ^ 4)) t_eq ∙ nibble_from_240 in
+              elim known.if-lit_len-eq15.branch [
+                | inr w ↦ absurd (w.if-lit_len-eq15.is ll15)
+                | inl w ↦
+                    let sp1 : known.src_pos.result ≡ 1 = omega only (sp0, known.src_pos.is) in
+                    let extra = length raw - 15 in
+                    let hlen_ok : known.src_pos.result + extra / 255 + 1 ≤ length src =
+                        grind only (hblk_src.0, hge, sp1) in
+                    let hlim_ok : 15 + extra ≤ known.len-dst_len.result - known.decode.dst_pos =
+                        omega only (hge, hdst, dp0) in
+                    let hvar_pos : IsVarintAt src known.src_pos.result extra =
+                        subst (λ p. IsVarintAt src p extra) (sym sp1) hvar in
+                    let hexact = w.read_varint_len.ensures.varint_exact extra hlen_ok hlim_ok hvar_pos in
+                    absurd (grind only (hexact, w.in-Ok.is, w.lit_len-is, w.src_pos-is, hblk.0, hge, sp1, known.src_pos-2.is, known.if-src_pos-src_len.is))
+              ]
+        ]
+    )

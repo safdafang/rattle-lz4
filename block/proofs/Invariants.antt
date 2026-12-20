@@ -1,0 +1,117 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.lz4_block.crate.given use
+    compress-given, compress_literals-given, decode_match_step-given, decompress-given,
+    read_varint_len-given, write_varint_len-given
+from Rattle.lz4_block.specs use
+    IsLiteralBlock, IsVarintAt, LAST_LITERALS, MFLIMIT, literal_encoded_len, literal_header_len
+from native.List use get_or, length
+from std.Bool use cond, false, true
+from std.List use List
+from std.Path use ◌≡◌
+
+abbrev pub write_varint_len {𝓁} : write_varint_len-given {𝓁, _}
+write_varint_len = record {
+  write_ff = λ now.
+      (now.i ≤ now.q)
+      × (length now.dst.old ≡ length now.args.dst.old)
+      × ((k : ℕ) → k < now.args.pos → get_or now.dst.old k 0 ≡ get_or now.args.dst.old k 0)
+      × ((j : ℕ) → j < now.i → get_or now.dst.old (now.args.pos + j) 0 ≡ 255);
+  write_ff-measure = λ now. now.q - now.i;
+}
+
+abbrev pub read_varint_len {𝓁} : read_varint_len-given {𝓁, _}
+read_varint_len = record {
+  read_varint = λ now.
+      (now.args.pos ≤ now.cur_pos)
+      × (now.cur_pos ≤ now.src_len)
+      × (now.args.base ≤ now.total)
+      × (now.total ≤ now.args.limit)
+      × (now.done ≡ true → now.args.pos < now.cur_pos)
+      × ((extra : ℕ)
+          → (now.args.pos + extra / 255 + 1 ≤ now.src_len)
+          → (now.args.base + extra ≤ now.args.limit)
+          → IsVarintAt now.args.src.now now.args.pos extra
+          → cond now.done
+              ((now.total ≡ now.args.base + extra) × (now.cur_pos ≡ now.args.pos + extra / 255 + 1))
+              ((now.cur_pos ≤ now.args.pos + extra / 255)
+                  × (now.total ≡ now.args.base + (now.cur_pos - now.args.pos) * 255)));
+  read_varint-measure = λ now. cond now.done 0 (now.src_len - now.cur_pos + 1);
+}
+
+abbrev pub compress_literals {𝓁} : compress_literals-given {𝓁, _}
+compress_literals = record {
+  copy_lit = λ now.
+      (now.i ≤ now.n)
+      × (length now.dst.old ≡ length now.args.dst.old)
+      × (now.out_pos ≡ literal_header_len now.n)
+      × (now.out_pos + now.n ≤ length now.dst.old)
+      × (now.n < 15 → get_or now.dst.old 0 0 ≡ now.n * 16)
+      × (15 ≤ now.n → (get_or now.dst.old 0 0 ≡ 240) × IsVarintAt now.dst.old 1 (now.n - 15))
+      × ((k : ℕ) → k < now.i → get_or now.dst.old (now.out_pos + k) 0 ≡ get_or now.args.src.now k 0);
+  copy_lit-measure = λ now. now.n - now.i;
+}
+
+abbrev pub decode_match_step {𝓁} : decode_match_step-given {𝓁, _}
+decode_match_step = record {
+  copy_match = λ now.
+      (now.j ≤ now.match_len)
+      × (1 ≤ now.offset)
+      × (now.offset ≤ now.args.dst_pos)
+      × (now.match_start + now.offset ≡ now.args.dst_pos)
+      × (now.args.dst_pos + now.match_len ≤ length now.args.dst.old)
+      × (length now.dst.old ≡ length now.args.dst.old);
+  copy_match-measure = λ now. now.match_len - now.j;
+}
+
+abbrev pub decompress {𝓁} : decompress-given {𝓁, _}
+decompress = record {
+  decode = λ now.
+      (now.src_pos ≤ now.src_len)
+      × (now.dst_pos ≤ now.dst_len)
+      × (length now.dst.old ≡ now.dst_len)
+      × ((raw : List ℕ)
+          → IsLiteralBlock raw now.args.src.now now.src_len
+          → length raw ≤ now.dst_len
+          → (now.src_pos ≡ 0) × (now.dst_pos ≡ 0));
+  decode-measure = λ now. now.src_len - now.src_pos;
+  copy_lit = λ now.
+      (now.i ≤ now.lit_len)
+      × (now.src_pos + now.lit_len ≤ now.src_len)
+      × (now.dst_pos + now.lit_len ≤ now.dst_len)
+      × (length now.dst.old ≡ now.dst_len)
+      × ((k : ℕ) → k < now.i
+          → get_or now.dst.old (now.dst_pos + k) 0 ≡ get_or now.args.src.now (now.src_pos + k) 0);
+  copy_lit-measure = λ now. now.lit_len - now.i;
+}
+
+abbrev pub compress {𝓁} : compress-given {𝓁, _}
+compress = record {
+  search = λ now.
+      (now.anchor ≤ now.ip)
+      × (now.anchor ≤ now.matchlimit)
+      × (now.ip ≤ now.src_len)
+      × (now.out_pos ≤ now.dst_len)
+      × (length now.dst.old ≡ now.dst_len)
+      × (length now.table ≡ 4096);
+  search-measure = λ now. now.src_len - now.ip;
+  extend = λ now.
+      (4 ≤ now.mlen)
+      × (now.ip + now.mlen ≤ now.matchlimit)
+      × (now.cand < now.ip);
+  extend-measure = λ now. now.matchlimit - (now.ip + now.mlen);
+  copy_seq_lit = λ now.
+      (now.i ≤ now.lit_len)
+      × (now.anchor + now.lit_len ≤ now.src_len)
+      × (now.out_pos + now.lit_len ≤ now.dst_len)
+      × (length now.dst.old ≡ now.dst_len);
+  copy_seq_lit-measure = λ now. now.lit_len - now.i;
+  copy_last_lit = λ now.
+      (now.i ≤ now.last_lit)
+      × (now.anchor + now.last_lit ≡ now.src_len)
+      × (now.out_pos + now.last_lit ≤ now.dst_len)
+      × (length now.dst.old ≡ now.dst_len);
+  copy_last_lit-measure = λ now. now.last_lit - now.i;
+}

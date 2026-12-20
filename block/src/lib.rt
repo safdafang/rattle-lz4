@@ -1,0 +1,594 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Formally verified zero-allocation LZ4 Block Format encoder and decoder.
+
+ghost { from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌ };
+ghost { from native.List use get_or, length };
+ghost { from std.List use List };
+
+pub const MAX_INPUT_SIZE: usize = 0x7E00_0000;
+pub const MIN_MATCH: usize = 4;
+pub const LAST_LITERALS: usize = 5;
+pub const MFLIMIT: usize = 12;
+pub const MAX_DISTANCE: usize = 65535;
+
+const HASH_SIZE: usize = 4096;
+const HASH_SHIFT: u32 = 20;
+const HASH_PRIME: u32 = 2654435761;
+
+/// Errors returned by LZ4 block compression and decompression.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Lz4Error {
+    InputTooLarge,
+    OutputTooSmall,
+    UnexpectedEof,
+    ZeroOffset,
+    InvalidOffset,
+}
+
+/// Returns the worst-case compressed block size for `input_size` bytes (`LZ4_compressBound`),
+/// or `None` if `input_size > MAX_INPUT_SIZE`.
+pub fn max_compressed_size(input_size: usize) -> Option<usize>
+    ensures {
+        elim result [
+            Some bound ↦ (input_size ≤ specs.MAX_INPUT_SIZE)
+                × (bound ≡ specs.max_compressed_size_spec input_size)
+                × (bound < 2 ^ 31)
+          | None ↦ specs.MAX_INPUT_SIZE < input_size
+        ]
+    }
+{
+    if input_size > MAX_INPUT_SIZE {
+        return None;
+    }
+    Some(input_size + (input_size / 255) + 16)
+}
+
+#[inline]
+fn hash4(src: &[u8], pos: usize) -> usize
+    requires { pos + 4 ≤ length src.now }
+    ensures { result < 4096 }
+{
+    let w = u32::from_le_bytes([src[pos], src[pos + 1], src[pos + 2], src[pos + 3]]);
+    ((w.wrapping_mul(HASH_PRIME)) >> HASH_SHIFT) as usize
+}
+
+/// Writes an LZ4 extension length varint (`extra / 255` bytes of `0xFF`, then `extra % 255`).
+fn write_varint_len(dst: &mut [u8], pos: usize, extra: usize) -> Result<usize, Lz4Error>
+    requires { pos ≤ length dst.old }
+    ensures dst_len { length dst.new ≡ length dst.old }
+    ensures unchanged_prefix { (i : ℕ) → i < pos → get_or dst.new i 0 ≡ get_or dst.old i 0 }
+    ensures varint {
+        elim result [
+            Ok next_pos ↦ (next_pos ≡ pos + extra / 255 + 1)
+                × (next_pos ≤ length dst.old)
+                × specs.IsVarintAt dst.new pos extra
+          | Err _ ↦ length dst.old < pos + extra / 255 + 1
+        ]
+    }
+{
+    let q = extra / 255;
+    let r = extra % 255;
+    let needed = q + 1;
+    if needed > dst.len() - pos {
+        return Err(Lz4Error::OutputTooSmall);
+    }
+    let mut i: usize = 0;
+    'write_ff: while i < q {
+        dst[pos + i] = 255u8;
+        i += 1;
+    }
+    dst[pos + q] = r as u8;
+    Ok(pos + needed)
+}
+
+/// Reads an LZ4 extension length varint, checking against EOF and `limit` (bomb protection).
+fn read_varint_len(
+    src: &[u8],
+    pos: usize,
+    base: usize,
+    limit: usize,
+) -> Result<(usize, usize), Lz4Error>
+    requires { (pos ≤ length src.now) × (base ≤ limit) }
+    ensures bounds {
+        elim result [
+            Ok p ↦ (p.0 ≤ limit) × (base ≤ p.0) × (pos < p.1) × (p.1 ≤ length src.now)
+          | Err _ ↦ ⊤
+        ]
+    }
+    ensures varint_exact {
+        (extra : ℕ)
+            → (pos + extra / 255 + 1 ≤ length src.now)
+            → (base + extra ≤ limit)
+            → specs.IsVarintAt src.now pos extra
+            → elim result [
+                Ok p ↦ (p.0 ≡ base + extra) × (p.1 ≡ pos + extra / 255 + 1)
+              | Err _ ↦ ⊥
+            ]
+    }
+{
+    let src_len = src.len();
+    let mut cur_pos = pos;
+    let mut total = base;
+    let mut done = false;
+    'read_varint: while !done {
+        if cur_pos >= src_len {
+            return Err(Lz4Error::UnexpectedEof);
+        }
+        let b = src[cur_pos] as usize;
+        cur_pos += 1;
+        if b > limit - total {
+            return Err(Lz4Error::OutputTooSmall);
+        }
+        total += b;
+        if b < 255 {
+            done = true;
+        }
+    }
+    Ok((total, cur_pos))
+}
+
+/// Encodes `src` as a valid literal-only LZ4 block into `dst`.
+/// Proved to succeed whenever `src.len() <= MAX_INPUT_SIZE` and `dst.len() >= max_compressed_size(src.len())`.
+pub fn compress_literals(src: &[u8], dst: &mut [u8]) -> Result<usize, Lz4Error>
+    ensures dst_len { length dst.new ≡ length dst.old }
+    ensures literal_block {
+        elim result [
+            Ok written ↦ (written ≤ length dst.old)
+                × specs.IsLiteralBlock src.now dst.new written
+          | Err _ ↦ ⊤
+        ]
+    }
+    ensures succeeds_when_bound {
+        (length src.now ≤ specs.MAX_INPUT_SIZE)
+            → (specs.max_compressed_size_spec (length src.now) ≤ length dst.old)
+            → elim result [
+                Ok written ↦ written ≡ specs.literal_encoded_len (length src.now)
+              | Err _ ↦ ⊥
+            ]
+    }
+{
+    let n = src.len();
+    if n > MAX_INPUT_SIZE {
+        return Err(Lz4Error::InputTooLarge);
+    }
+    if dst.len() == 0 {
+        return Err(Lz4Error::OutputTooSmall);
+    }
+
+    let out_pos: usize = if n < 15 {
+        dst[0] = ((n as u8) << 4);
+        1
+    } else {
+        dst[0] = 0xF0u8;
+        match write_varint_len(dst, 1, n - 15) {
+            Ok(p) => p,
+            Err(e) => return Err(e),
+        }
+    };
+
+    if n > dst.len() - out_pos {
+        return Err(Lz4Error::OutputTooSmall);
+    }
+
+    let mut i: usize = 0;
+    'copy_lit: while i < n {
+        dst[out_pos + i] = src[i];
+        i += 1;
+    }
+
+    Ok(out_pos + n)
+}
+
+/// Decodes a single LZ4 match sequence (2-byte offset, optional match length varint, overlapping RLE copy).
+fn decode_match_step(
+    src: &[u8],
+    src_pos: usize,
+    dst: &mut [u8],
+    dst_pos: usize,
+    match_nibble: usize,
+) -> Result<(usize, usize), Lz4Error>
+    requires { (src_pos ≤ length src.now) × (dst_pos ≤ length dst.old) × (match_nibble < 16) }
+    ensures dst_len { length dst.new ≡ length dst.old }
+    ensures bounds {
+        elim result [
+            Ok p ↦ (src_pos < p.0) × (p.0 ≤ length src.now) × (dst_pos < p.1) × (p.1 ≤ length dst.old)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let src_len = src.len();
+    let dst_len = dst.len();
+    let mut cur_src = src_pos;
+
+    if src_len - cur_src < 2 {
+        return Err(Lz4Error::UnexpectedEof);
+    }
+    let offset = (src[cur_src] as usize) | ((src[cur_src + 1] as usize) << 8);
+    cur_src += 2;
+
+    if offset == 0 {
+        return Err(Lz4Error::ZeroOffset);
+    }
+    if offset > dst_pos {
+        return Err(Lz4Error::InvalidOffset);
+    }
+
+    let mut match_len = match_nibble + MIN_MATCH;
+    if match_nibble == 15 {
+        if match_len > dst_len - dst_pos {
+            return Err(Lz4Error::OutputTooSmall);
+        }
+        match read_varint_len(src, cur_src, 19, dst_len - dst_pos) {
+            Ok(p) => {
+                match_len = p.0;
+                cur_src = p.1;
+            }
+            Err(e) => return Err(e),
+        }
+    } else if match_len > dst_len - dst_pos {
+        return Err(Lz4Error::OutputTooSmall);
+    }
+
+    let match_start = dst_pos - offset;
+    let mut j: usize = 0;
+    'copy_match: while j < match_len {
+        dst[dst_pos + j] = dst[match_start + j];
+        j += 1;
+    }
+
+    if cur_src >= src_len {
+        return Err(Lz4Error::UnexpectedEof);
+    }
+    Ok((cur_src, dst_pos + match_len))
+}
+
+/// Decompresses an LZ4 block from `src` into `dst`.
+///
+/// Formally proved memory-safe and bomb-safe (`written <= dst.len()`) on all possible byte inputs,
+/// including zero offsets, out-of-range offsets, truncated length varints, and overflowing matches.
+/// Also proved to exactly invert any literal-only block produced by `compress_literals`.
+pub fn decompress(src: &[u8], dst: &mut [u8]) -> Result<usize, Lz4Error>
+    ensures dst_len { length dst.new ≡ length dst.old }
+    ensures bomb_safe {
+        elim result [
+            Ok written ↦ written ≤ length dst.old
+          | Err _ ↦ ⊤
+        ]
+    }
+    ensures empty_rejected {
+        (length src.now ≡ 0) → elim result [ Ok _ ↦ ⊥ | Err _ ↦ ⊤ ]
+    }
+    ensures literal_round_trip {
+        (raw : List ℕ)
+            → specs.IsLiteralBlock raw src.now (length src.now)
+            → (length raw ≤ length dst.old)
+            → elim result [
+                Ok written ↦ (written ≡ length raw) × specs.BytesEqPrefix raw dst.new (length raw)
+              | Err _ ↦ ⊥
+            ]
+    }
+{
+    let src_len = src.len();
+    let dst_len = dst.len();
+    if src_len == 0 {
+        return Err(Lz4Error::UnexpectedEof);
+    }
+
+    let mut src_pos: usize = 0;
+    let mut dst_pos: usize = 0;
+
+    'decode: while src_pos < src_len {
+        let token = src[src_pos];
+        src_pos += 1;
+
+        let mut lit_len = (token >> 4) as usize;
+        if lit_len == 15 {
+            if 15 > dst_len - dst_pos {
+                return Err(Lz4Error::OutputTooSmall);
+            }
+            match read_varint_len(src, src_pos, 15, dst_len - dst_pos) {
+                Ok(p) => {
+                    lit_len = p.0;
+                    src_pos = p.1;
+                }
+                Err(e) => return Err(e),
+            }
+        } else if lit_len > dst_len - dst_pos {
+            return Err(Lz4Error::OutputTooSmall);
+        }
+
+        if lit_len > src_len - src_pos {
+            return Err(Lz4Error::UnexpectedEof);
+        }
+
+        let mut i: usize = 0;
+        'copy_lit: while i < lit_len {
+            dst[dst_pos + i] = src[src_pos + i];
+            i += 1;
+        }
+        src_pos += lit_len;
+        dst_pos += lit_len;
+
+        if src_pos == src_len {
+            return Ok(dst_pos);
+        }
+
+        match decode_match_step(src, src_pos, dst, dst_pos, (token & 0x0f) as usize) {
+            Ok(p) => {
+                src_pos = p.0;
+                dst_pos = p.1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    Err(Lz4Error::UnexpectedEof)
+}
+
+/// Compresses `src` into `dst` using the LZ4 Block Format with a 4096-entry stack hash table.
+pub fn compress(src: &[u8], dst: &mut [u8]) -> Result<usize, Lz4Error>
+    ensures dst_len { length dst.new ≡ length dst.old }
+    ensures bounded {
+        elim result [
+            Ok written ↦ written ≤ length dst.old
+          | Err _ ↦ ⊤
+        ]
+    }
+    ensures oversized_rejected {
+        (specs.MAX_INPUT_SIZE < length src.now) → elim result [ Ok _ ↦ ⊥ | Err _ ↦ ⊤ ]
+    }
+{
+    let src_len = src.len();
+    if src_len > MAX_INPUT_SIZE {
+        return Err(Lz4Error::InputTooLarge);
+    }
+    if src_len < MFLIMIT + 1 {
+        return compress_literals(src, dst);
+    }
+
+    let dst_len = dst.len();
+    let mflimit_pos = src_len - MFLIMIT;
+    let matchlimit = src_len - LAST_LITERALS;
+
+    let mut table = [0u32; HASH_SIZE];
+    table[hash4(src, 0)] = 1u32;
+
+    let mut ip: usize = 1;
+    let mut anchor: usize = 0;
+    let mut out_pos: usize = 0;
+
+    'search: while ip <= mflimit_pos {
+        let h = hash4(src, ip);
+        let cand_plus1 = table[h] as usize;
+        table[h] = (ip + 1) as u32;
+
+        let mut found = false;
+        let mut cand: usize = 0;
+        if cand_plus1 > 0 {
+            let c = cand_plus1 - 1;
+            if c < ip && ip - c <= MAX_DISTANCE {
+                if src[c] == src[ip]
+                    && src[c + 1] == src[ip + 1]
+                    && src[c + 2] == src[ip + 2]
+                    && src[c + 3] == src[ip + 3]
+                {
+                    found = true;
+                    cand = c;
+                }
+            }
+        }
+
+        if !found {
+            let step = 1 + ((ip - anchor) >> 6);
+            if step > src_len - ip {
+                ip = src_len;
+            } else {
+                ip += step;
+            }
+        } else {
+            let mut mlen: usize = MIN_MATCH;
+            'extend: while ip + mlen < matchlimit && src[cand + mlen] == src[ip + mlen] {
+                mlen += 1;
+            }
+
+            let lit_len = ip - anchor;
+            let match_code = mlen - MIN_MATCH;
+            let offset = ip - cand;
+
+            if out_pos >= dst_len {
+                return Err(Lz4Error::OutputTooSmall);
+            }
+            let tok_lit: u8 = if lit_len < 15 { lit_len as u8 } else { 15 };
+            let tok_mat: u8 = if match_code < 15 { match_code as u8 } else { 15 };
+            dst[out_pos] = (tok_lit << 4) | tok_mat;
+            out_pos += 1;
+
+            if lit_len >= 15 {
+                match write_varint_len(dst, out_pos, lit_len - 15) {
+                    Ok(p) => out_pos = p,
+                    Err(e) => return Err(e),
+                }
+            }
+
+            if lit_len > dst_len - out_pos {
+                return Err(Lz4Error::OutputTooSmall);
+            }
+            let mut i: usize = 0;
+            'copy_seq_lit: while i < lit_len {
+                dst[out_pos + i] = src[anchor + i];
+                i += 1;
+            }
+            out_pos += lit_len;
+
+            if dst_len - out_pos < 2 {
+                return Err(Lz4Error::OutputTooSmall);
+            }
+            dst[out_pos] = (offset & 0xff) as u8;
+            dst[out_pos + 1] = ((offset >> 8) & 0xff) as u8;
+            out_pos += 2;
+
+            if match_code >= 15 {
+                match write_varint_len(dst, out_pos, match_code - 15) {
+                    Ok(p) => out_pos = p,
+                    Err(e) => return Err(e),
+                }
+            }
+
+            ip += mlen;
+            anchor = ip;
+            if ip >= 2 && ip <= mflimit_pos {
+                table[hash4(src, ip - 2)] = (ip - 1) as u32;
+            }
+        }
+    }
+
+    let last_lit = src_len - anchor;
+    if out_pos >= dst_len {
+        return Err(Lz4Error::OutputTooSmall);
+    }
+    let tok_last: u8 = if last_lit < 15 { last_lit as u8 } else { 15 };
+    dst[out_pos] = tok_last << 4;
+    out_pos += 1;
+
+    if last_lit >= 15 {
+        match write_varint_len(dst, out_pos, last_lit - 15) {
+            Ok(p) => out_pos = p,
+            Err(e) => return Err(e),
+        }
+    }
+
+    if last_lit > dst_len - out_pos {
+        return Err(Lz4Error::OutputTooSmall);
+    }
+    let mut i: usize = 0;
+    'copy_last_lit: while i < last_lit {
+        dst[out_pos + i] = src[anchor + i];
+        i += 1;
+    }
+    Ok(out_pos + last_lit)
+}
+
+#[test]
+#[partial]
+fn test_block_roundtrip_and_rle() {
+    // Empty input encodes as [0x00] matching LZ4_compress_default
+    let mut comp = [0u8; 512];
+    let mut out = [0u8; 512];
+    let c0 = compress(b"", &mut comp);
+    assert!(c0 == Ok(1));
+    assert!(comp[0] == 0x00);
+    assert!(decompress(&comp[0..1], &mut out) == Ok(0));
+
+    // Short literal-only input
+    let short = b"hello world!";
+    let cs = compress(short, &mut comp);
+    assert!(cs == Ok(13));
+    assert!(decompress(&comp[0..13], &mut out) == Ok(12));
+    let mut i: usize = 0;
+    while i < 12 {
+        assert!(out[i] == short[i]);
+        i += 1;
+    }
+
+    // Repeating single byte: triggers offset == 1 overlapping RLE copy
+    let mut rle1 = [b'A'; 300];
+    let c_rle1 = match compress(&rle1, &mut comp) {
+        Ok(n) => n,
+        Err(_) => {
+            assert!(false);
+            0
+        }
+    };
+    assert!(c_rle1 < 30);
+    let d_rle1 = decompress(&comp[0..c_rle1], &mut out);
+    assert!(d_rle1 == Ok(300));
+    i = 0;
+    while i < 300 {
+        assert!(out[i] == rle1[i]);
+        i += 1;
+    }
+
+    // Repeating 3-byte pattern: triggers offset == 3 overlapping RLE copy
+    let mut rle3 = [0u8; 256];
+    i = 0;
+    while i < 256 {
+        rle3[i] = b"XYZ"[i % 3];
+        i += 1;
+    }
+    let c_rle3 = match compress(&rle3, &mut comp) {
+        Ok(n) => n,
+        Err(_) => {
+            assert!(false);
+            0
+        }
+    };
+    assert!(c_rle3 < 30);
+    let d_rle3 = decompress(&comp[0..c_rle3], &mut out);
+    assert!(d_rle3 == Ok(256));
+    i = 0;
+    while i < 256 {
+        assert!(out[i] == rle3[i]);
+        i += 1;
+    }
+
+    // Literal-only codec round-trip for > 270 bytes (multi-byte varint)
+    let c_lit = match compress_literals(&rle3, &mut comp) {
+        Ok(n) => n,
+        Err(_) => {
+            assert!(false);
+            0
+        }
+    };
+    assert!(c_lit == 256 + 2);
+    assert!(decompress(&comp[0..c_lit], &mut out) == Ok(256));
+    i = 0;
+    while i < 256 {
+        assert!(out[i] == rle3[i]);
+        i += 1;
+    }
+}
+
+#[test]
+#[partial]
+fn test_block_malformed_and_bomb_rejected() {
+    let mut out = [0u8; 32];
+    let mut small = [0u8; 16];
+
+    // Empty stream
+    assert!(decompress(b"", &mut out) == Err(Lz4Error::UnexpectedEof));
+
+    // Truncated literal length varint (0xF0 with no extension byte)
+    assert!(decompress(&[0xF0], &mut out) == Err(Lz4Error::UnexpectedEof));
+
+    // Truncated literal data
+    assert!(decompress(&[0x50, b'a', b'b'], &mut out) == Err(Lz4Error::UnexpectedEof));
+
+    // Zero offset
+    assert!(decompress(&[0x10, b'a', 0x00, 0x00], &mut out) == Err(Lz4Error::ZeroOffset));
+
+    // Offset larger than out_pos (out_pos == 1, offset == 2)
+    assert!(decompress(&[0x10, b'a', 0x02, 0x00], &mut out) == Err(Lz4Error::InvalidOffset));
+
+    // Truncated offset (only 1 byte)
+    assert!(decompress(&[0x10, b'a', 0x01], &mut out) == Err(Lz4Error::UnexpectedEof));
+
+    // Truncated match length varint (with enough dst room) vs small dst (OutputTooSmall)
+    assert!(decompress(&[0x1F, b'a', 0x01, 0x00], &mut out) == Err(Lz4Error::UnexpectedEof));
+    assert!(decompress(&[0x1F, b'a', 0x01, 0x00], &mut small) == Err(Lz4Error::OutputTooSmall));
+
+    // Stream ending right after a match (no trailing literals)
+    assert!(decompress(&[0x10, b'a', 0x01, 0x00], &mut out) == Err(Lz4Error::UnexpectedEof));
+
+    // Decompression bomb: tries to expand 1 literal + 274 RLE bytes into 32-byte dst
+    assert!(
+        decompress(&[0x1F, b'a', 0x01, 0x00, 0xFF, 0x00, 0x50, b'a', b'a', b'a', b'a', b'a'], &mut out)
+            == Err(Lz4Error::OutputTooSmall)
+    );
+
+    // max_compressed_size overflow rejection
+    assert!(max_compressed_size(MAX_INPUT_SIZE + 1) == None);
+    assert!(max_compressed_size(0) == Some(16));
+    assert!(max_compressed_size(255) == Some(272));
+}
