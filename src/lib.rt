@@ -1,0 +1,56 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Formally verified zero-allocation LZ4 compression library (Block Format, Frame Format v1.6.4, XXH32).
+
+pub use lz4_block as block;
+pub use lz4_frame as frame;
+pub use lz4_xxh32 as xxh32;
+
+#[test]
+#[partial]
+fn test_end_to_end_pipeline() {
+    let payload = b"rattle-lz4 end-to-end verified compression: block + frame v1.6.4 + xxh32! rattle-lz4 end-to-end verified compression!";
+
+    // 1. XXH32 one-shot vs streaming
+    let h_oneshot = xxh32::xxh32(payload, 0);
+    let mut h_stream = xxh32::Xxh32::new(0);
+    h_stream.update(&payload[0..19]);
+    h_stream.update(&payload[19..payload.len()]);
+    assert!(h_stream.digest() == h_oneshot);
+
+    // 2. LZ4 Block round-trip
+    let mut blk_comp = [0u8; 256];
+    let mut blk_dec = [0u8; 256];
+    let blk_clen = match block::compress(payload, &mut blk_comp) {
+        Ok(n) => n,
+        Err(_) => {
+            assert!(false);
+            0
+        }
+    };
+    assert!(blk_clen < payload.len());
+    let blk_dlen = block::decompress(&blk_comp[0..blk_clen], &mut blk_dec);
+    assert!(blk_dlen == Ok(payload.len()));
+    assert!(&blk_dec[0..payload.len()] == payload);
+
+    // 3. LZ4 Frame v1.6.4 round-trip with block checksum, content checksum, and content size
+    let opts = frame::FrameOptions {
+        block_max_size_id: frame::BLOCK_SIZE_64K,
+        block_checksum: true,
+        content_checksum: true,
+        content_size: true,
+    };
+    let mut frm_comp = [0u8; 256];
+    let mut frm_dec = [0u8; 256];
+    let frm_clen = match frame::compress_frame(payload, &mut frm_comp, &opts) {
+        Ok(n) => n,
+        Err(_) => {
+            assert!(false);
+            0
+        }
+    };
+    let frm_dlen = frame::decompress_frame(&frm_comp[0..frm_clen], &mut frm_dec);
+    assert!(frm_dlen == Ok(payload.len()));
+    assert!(&frm_dec[0..payload.len()] == payload);
+}

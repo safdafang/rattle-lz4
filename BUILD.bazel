@@ -1,0 +1,19 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+package(default_visibility = ["//visibility:public"])
+
+rattle_library(
+    name = "rattle_lz4",
+    deps = [
+        "@rattle//library/std",
+        "//xxh32:lz4_xxh32",
+        "//block:lz4_block",
+        "//frame:lz4_frame",
+    ],
+)
+
+rattle_test(
+    name = "rattle_lz4_test",
+    size = "small",
+    crate = ":rattle_lz4",
+)

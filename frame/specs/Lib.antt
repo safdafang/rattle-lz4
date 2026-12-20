@@ -1,0 +1,68 @@
+-- Formal specifications and overflow-freedom proofs for LZ4 Frame Format v1.6.4.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use eqb
+from native.List use get_or, length
+from std.Bool use Bool, cond
+from std.List use List
+from std.Path use ◌≡◌
+
+abbrev pub FRAME_MAGIC : ℕ
+FRAME_MAGIC = 407708164
+
+abbrev pub MAX_FRAME_INPUT_SIZE : ℕ
+MAX_FRAME_INPUT_SIZE = 2113929216
+
+abbrev pub BLOCK_SIZE_64K_BYTES : ℕ
+BLOCK_SIZE_64K_BYTES = 65536
+
+abbrev pub BLOCK_SIZE_256K_BYTES : ℕ
+BLOCK_SIZE_256K_BYTES = 262144
+
+abbrev pub BLOCK_SIZE_1M_BYTES : ℕ
+BLOCK_SIZE_1M_BYTES = 1048576
+
+abbrev pub BLOCK_SIZE_4M_BYTES : ℕ
+BLOCK_SIZE_4M_BYTES = 4194304
+
+-- Little-endian LZ4 Frame v1.6.4 magic number 0x184D2204 = [0x04, 0x22, 0x4D, 0x18].
+abbrev pub HasFrameMagic : List ℕ → Type 0
+HasFrameMagic src =
+    (4 ≤ length src)
+    × (get_or src 0 0 ≡ 4)
+    × (get_or src 1 0 ≡ 34)
+    × (get_or src 2 0 ≡ 77)
+    × (get_or src 3 0 ≡ 24)
+
+-- Exact upper bound on compressed LZ4 Frame wire length with uncompressed-block fallback.
+abbrev pub frame_header_len : Bool → ℕ
+frame_header_len has_content_size = cond has_content_size 15 7
+
+abbrev pub frame_footer_len : Bool → ℕ
+frame_footer_len has_content_checksum = cond has_content_checksum 8 4
+
+abbrev pub frame_num_blocks_id : ℕ → ℕ → ℕ
+frame_num_blocks_id input_size id =
+    cond (eqb input_size 0) 0 (
+      cond (eqb id 4) ((input_size + 65535) / 65536) (
+      cond (eqb id 5) ((input_size + 262143) / 262144) (
+      cond (eqb id 6) ((input_size + 1048575) / 1048576)
+                      ((input_size + 4194303) / 4194304))))
+
+abbrev pub frame_compress_bound_spec : ℕ → ℕ → Bool → Bool → Bool → ℕ
+frame_compress_bound_spec input_size id has_bchk has_csize has_cchk =
+    let per_block = cond has_bchk 8 4 in
+    frame_header_len has_csize
+    + input_size
+    + frame_num_blocks_id input_size id * per_block
+    + frame_footer_len has_cchk
+
+-- Proof that frame_compress_bound_spec never overflows 32-bit signed or 64-bit unsigned integers
+-- for any valid LZ4 Frame block size ID (4 = 64K, 5 = 256K, 6 = 1M, 7 = 4M).
+pub frame_bound_overflow_free : (input_size id : ℕ) (has_bchk has_csize has_cchk : Bool)
+    → input_size ≤ MAX_FRAME_INPUT_SIZE
+    → (4 ≤ id) × (id ≤ 7)
+    → (frame_compress_bound_spec input_size id has_bchk has_csize has_cchk < 2 ^ 31)
+      × (frame_compress_bound_spec input_size id has_bchk has_csize has_cchk < 2 ^ 64)
+frame_bound_overflow_free input_size id has_bchk has_csize has_cchk hin hid =
+    (grind_qf, grind_qf)

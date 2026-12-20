@@ -1,0 +1,39 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.lz4_frame.crate.given use compress_frame-given, decompress_frame-given
+from native.List use length
+from std.Bool use cond
+from std.Path use ◌≡◌
+
+abbrev pub compress_frame {𝓁} : compress_frame-given {𝓁, _}
+compress_frame = record {
+  encode_blocks = λ now.
+      (now.src_pos ≤ now.src_len)
+      × (now.out_pos ≤ now.dst_len)
+      × (length now.dst.old ≡ now.dst_len);
+  encode_blocks-measure = λ now. now.src_len - now.src_pos;
+  copy_uncomp = λ now.
+      (now.i ≤ now.chunk)
+      × (now.src_pos + now.chunk ≤ now.src_len)
+      × (now.out_pos + 4 + now.chunk ≤ now.dst_len)
+      × (length now.dst.old ≡ now.dst_len);
+  copy_uncomp-measure = λ now. now.chunk - now.i;
+}
+
+abbrev pub decompress_frame {𝓁} : decompress_frame-given {𝓁, _}
+decompress_frame = record {
+  decode_blocks = λ now.
+      (now.src_pos ≤ now.src_len)
+      × (now.dst_pos ≤ now.dst_len)
+      × (length now.dst.old ≡ now.dst_len)
+      × (now.content_hasher.buf_len < 16);
+  decode_blocks-measure = λ now. cond now.finished 0 (now.src_len - now.src_pos + 1);
+  copy_raw = λ now.
+      (now.i ≤ now.block_size)
+      × (now.src_pos + now.block_size ≤ now.src_len)
+      × (now.dst_pos + now.block_size ≤ now.dst_len)
+      × (length now.dst.old ≡ now.dst_len);
+  copy_raw-measure = λ now. now.block_size - now.i;
+}

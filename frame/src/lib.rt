@@ -1,0 +1,621 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Formally verified zero-allocation LZ4 Frame Format v1.6.4 encoder and decoder.
+
+ghost { from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌, ◌≤◌ };
+ghost { from native.List use length };
+
+use lz4_block::{Lz4Error, compress as block_compress, decompress as block_decompress};
+use lz4_xxh32::{Xxh32, header_checksum, xxh32};
+
+pub const FRAME_MAGIC: u32 = 0x184D_2204;
+pub const MAX_FRAME_INPUT_SIZE: usize = 0x7E00_0000;
+
+pub const BLOCK_SIZE_64K: u8 = 4;
+pub const BLOCK_SIZE_256K: u8 = 5;
+pub const BLOCK_SIZE_1M: u8 = 6;
+pub const BLOCK_SIZE_4M: u8 = 7;
+
+const FLG_VERSION_MASK: u8 = 0xC0;
+const FLG_VERSION_01: u8 = 0x40;
+const FLG_B_INDEP: u8 = 0x20;
+const FLG_B_CHECKSUM: u8 = 0x10;
+const FLG_C_SIZE: u8 = 0x08;
+const FLG_C_CHECKSUM: u8 = 0x04;
+const FLG_RESERVED: u8 = 0x02;
+const FLG_DICT_ID: u8 = 0x01;
+
+const BLOCK_UNCOMPRESSED_FLAG: u32 = 0x8000_0000;
+const BLOCK_SIZE_MASK: u32 = 0x7FFF_FFFF;
+
+/// Errors returned by LZ4 Frame Format encoding and decoding.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum FrameError {
+    InputTooLarge,
+    OutputTooSmall,
+    UnexpectedEof,
+    InvalidMagic,
+    InvalidHeader,
+    HeaderChecksumMismatch,
+    UnsupportedFeature,
+    BlockTooLarge,
+    BlockChecksumMismatch,
+    ContentChecksumMismatch,
+    ContentSizeMismatch,
+    CorruptedBlock,
+    TrailingData,
+}
+
+/// Configuration for LZ4 Frame Format v1.6.4 encoding (independent blocks).
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct FrameOptions {
+    pub block_max_size_id: u8,
+    pub block_checksum: bool,
+    pub content_checksum: bool,
+    pub content_size: bool,
+}
+
+impl FrameOptions {
+    /// Default options: 64 KiB independent blocks with content checksum enabled.
+    pub fn default_options() -> FrameOptions {
+        FrameOptions {
+            block_max_size_id: BLOCK_SIZE_64K,
+            block_checksum: false,
+            content_checksum: true,
+            content_size: false,
+        }
+    }
+}
+
+/// Converts a BD block maximum size ID (`4..=7`) into its byte limit (`64 KiB .. 4 MiB`).
+pub fn block_max_bytes(id: u8) -> Option<usize>
+    ensures {
+        elim result [
+            Some sz ↦ (65536 ≤ sz) × (sz ≤ 4194304)
+          | None ↦ ⊤
+        ]
+    }
+{
+    if id == BLOCK_SIZE_64K {
+        Some(65_536)
+    } else if id == BLOCK_SIZE_256K {
+        Some(262_144)
+    } else if id == BLOCK_SIZE_1M {
+        Some(1_048_576)
+    } else if id == BLOCK_SIZE_4M {
+        Some(4_194_304)
+    } else {
+        None
+    }
+}
+
+/// Returns the worst-case LZ4 Frame wire size for `input_size` bytes under `opts`,
+/// or `None` if `input_size > MAX_FRAME_INPUT_SIZE` or `opts.block_max_size_id` is invalid.
+pub fn frame_compress_bound(input_size: usize, opts: &FrameOptions) -> Option<usize>
+    ensures {
+        elim result [
+            Some bound ↦ (input_size ≤ specs.MAX_FRAME_INPUT_SIZE) × (bound < 2 ^ 31)
+          | None ↦ ⊤
+        ]
+    }
+{
+    if input_size > MAX_FRAME_INPUT_SIZE {
+        return None;
+    }
+    let id = opts.block_max_size_id;
+    let num_blocks: usize = if input_size == 0 {
+        if id < BLOCK_SIZE_64K || id > BLOCK_SIZE_4M {
+            return None;
+        }
+        0
+    } else if id == BLOCK_SIZE_64K {
+        (input_size + 65_535) / 65_536
+    } else if id == BLOCK_SIZE_256K {
+        (input_size + 262_143) / 262_144
+    } else if id == BLOCK_SIZE_1M {
+        (input_size + 1_048_575) / 1_048_576
+    } else if id == BLOCK_SIZE_4M {
+        (input_size + 4_194_303) / 4_194_304
+    } else {
+        return None;
+    };
+    let header_len: usize = if opts.content_size { 15 } else { 7 };
+    let footer_len: usize = if opts.content_checksum { 8 } else { 4 };
+    let per_block: usize = if opts.block_checksum { 8 } else { 4 };
+    Some(header_len + input_size + num_blocks * per_block + footer_len)
+}
+
+#[inline]
+fn read_u32_le(src: &[u8], off: usize) -> u32
+    requires { off + 4 ≤ length src.now }
+{
+    u32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]])
+}
+
+#[inline]
+fn read_u64_le(src: &[u8], off: usize) -> u64
+    requires { off + 8 ≤ length src.now }
+{
+    u64::from_le_bytes([
+        src[off],
+        src[off + 1],
+        src[off + 2],
+        src[off + 3],
+        src[off + 4],
+        src[off + 5],
+        src[off + 6],
+        src[off + 7],
+    ])
+}
+
+#[inline]
+fn write_u32_le(dst: &mut [u8], off: usize, val: u32)
+    requires { off + 4 ≤ length dst.old }
+    ensures { length dst.new ≡ length dst.old }
+{
+    let b = val.to_le_bytes();
+    dst[off] = b[0];
+    dst[off + 1] = b[1];
+    dst[off + 2] = b[2];
+    dst[off + 3] = b[3];
+}
+
+#[inline]
+fn write_u64_le(dst: &mut [u8], off: usize, val: u64)
+    requires { off + 8 ≤ length dst.old }
+    ensures { length dst.new ≡ length dst.old }
+{
+    let b = val.to_le_bytes();
+    dst[off] = b[0];
+    dst[off + 1] = b[1];
+    dst[off + 2] = b[2];
+    dst[off + 3] = b[3];
+    dst[off + 4] = b[4];
+    dst[off + 5] = b[5];
+    dst[off + 6] = b[6];
+    dst[off + 7] = b[7];
+}
+
+/// Encodes `src` into an LZ4 Frame Format v1.6.4 frame in `dst`.
+///
+/// Uses independent blocks and automatically falls back to uncompressed block storage
+/// whenever compression does not strictly shrink a block.
+pub fn compress_frame(src: &[u8], dst: &mut [u8], opts: &FrameOptions) -> Result<usize, FrameError>
+    ensures dst_len { length dst.new ≡ length dst.old }
+    ensures bounded {
+        elim result [
+            Ok written ↦ written ≤ length dst.old
+          | Err _ ↦ ⊤
+        ]
+    }
+    ensures oversized_rejected {
+        (specs.MAX_FRAME_INPUT_SIZE < length src.now) → elim result [ Ok _ ↦ ⊥ | Err _ ↦ ⊤ ]
+    }
+{
+    let src_len = src.len();
+    let dst_len = dst.len();
+    if src_len > MAX_FRAME_INPUT_SIZE {
+        return Err(FrameError::InputTooLarge);
+    }
+    let block_max = match block_max_bytes(opts.block_max_size_id) {
+        Some(b) => b,
+        None => return Err(FrameError::InvalidHeader),
+    };
+
+    let header_len: usize = if opts.content_size { 15 } else { 7 };
+    if dst_len < header_len {
+        return Err(FrameError::OutputTooSmall);
+    }
+
+    // 4-byte little-endian magic 0x184D2204
+    write_u32_le(dst, 0, FRAME_MAGIC);
+
+    // FLG and BD descriptor bytes
+    let mut flg: u8 = FLG_VERSION_01 | FLG_B_INDEP;
+    if opts.block_checksum {
+        flg |= FLG_B_CHECKSUM;
+    }
+    if opts.content_size {
+        flg |= FLG_C_SIZE;
+    }
+    if opts.content_checksum {
+        flg |= FLG_C_CHECKSUM;
+    }
+    let bd: u8 = (opts.block_max_size_id & 0x07) << 4;
+
+    dst[4] = flg;
+    dst[5] = bd;
+
+    let mut out_pos: usize = 6;
+    if opts.content_size {
+        write_u64_le(dst, 6, src_len as u64);
+        out_pos = 14;
+    }
+
+    let hc = header_checksum(&dst[4..out_pos]);
+    dst[out_pos] = hc;
+    out_pos += 1;
+
+    let mut src_pos: usize = 0;
+    'encode_blocks: while src_pos < src_len {
+        let rem = src_len - src_pos;
+        let chunk = if rem < block_max { rem } else { block_max };
+        let bchk_len: usize = if opts.block_checksum { 4 } else { 0 };
+
+        if dst_len - out_pos < 4 + chunk + bchk_len {
+            return Err(FrameError::OutputTooSmall);
+        }
+
+        let data_start = out_pos + 4;
+        let mut stored_len: usize = chunk;
+        let mut is_compressed = false;
+
+        if chunk > 1 {
+            let cap_end = data_start + (chunk - 1);
+            match block_compress(&src[src_pos..src_pos + chunk], &mut dst[data_start..cap_end]) {
+                Ok(clen) => {
+                    if clen < chunk {
+                        stored_len = clen;
+                        is_compressed = true;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+
+        if is_compressed {
+            write_u32_le(dst, out_pos, stored_len as u32);
+        } else {
+            write_u32_le(dst, out_pos, BLOCK_UNCOMPRESSED_FLAG | (chunk as u32));
+            let mut i: usize = 0;
+            'copy_uncomp: while i < chunk {
+                dst[data_start + i] = src[src_pos + i];
+                i += 1;
+            }
+            stored_len = chunk;
+        }
+
+        out_pos = data_start + stored_len;
+
+        if opts.block_checksum {
+            let bchk = xxh32(&dst[data_start..out_pos], 0);
+            write_u32_le(dst, out_pos, bchk);
+            out_pos += 4;
+        }
+
+        src_pos += chunk;
+    }
+
+    // EndMark (0x00000000) + optional Content Checksum
+    let footer_len: usize = if opts.content_checksum { 8 } else { 4 };
+    if dst_len - out_pos < footer_len {
+        return Err(FrameError::OutputTooSmall);
+    }
+
+    write_u32_le(dst, out_pos, 0u32);
+    out_pos += 4;
+
+    if opts.content_checksum {
+        let cchk = xxh32(src, 0);
+        write_u32_le(dst, out_pos, cchk);
+        out_pos += 4;
+    }
+
+    Ok(out_pos)
+}
+
+/// Decodes and verifies an LZ4 Frame Format v1.6.4 frame from `src` into `dst`.
+///
+/// Enforces magic, version, reserved bits, header checksum, independent block bounds,
+/// optional per-block XXH32 checksums, optional content XXH32 checksum, optional content size,
+/// trailing-byte rejection, and strict decompression-bomb protection (`written <= dst.len()`).
+pub fn decompress_frame(src: &[u8], dst: &mut [u8]) -> Result<usize, FrameError>
+    ensures dst_len { length dst.new ≡ length dst.old }
+    ensures bomb_safe {
+        elim result [
+            Ok written ↦ written ≤ length dst.old
+          | Err _ ↦ ⊤
+        ]
+    }
+    ensures short_rejected {
+        (length src.now < 7) → elim result [ Ok _ ↦ ⊥ | Err _ ↦ ⊤ ]
+    }
+{
+    let src_len = src.len();
+    let dst_len = dst.len();
+    if src_len < 7 {
+        return Err(FrameError::UnexpectedEof);
+    }
+
+    let magic = read_u32_le(src, 0);
+    if magic != FRAME_MAGIC {
+        return Err(FrameError::InvalidMagic);
+    }
+
+    let flg = src[4];
+    let bd = src[5];
+
+    if (flg & FLG_VERSION_MASK) != FLG_VERSION_01 {
+        return Err(FrameError::InvalidHeader);
+    }
+    if (flg & FLG_RESERVED) != 0 {
+        return Err(FrameError::InvalidHeader);
+    }
+    if (bd & 0x8F) != 0 {
+        return Err(FrameError::InvalidHeader);
+    }
+    let block_max = match block_max_bytes((bd >> 4) & 0x07) {
+        Some(b) => b,
+        None => return Err(FrameError::InvalidHeader),
+    };
+    if (flg & FLG_B_INDEP) == 0 {
+        return Err(FrameError::UnsupportedFeature);
+    }
+    if (flg & FLG_DICT_ID) != 0 {
+        return Err(FrameError::UnsupportedFeature);
+    }
+
+    let has_block_checksum = (flg & FLG_B_CHECKSUM) != 0;
+    let has_content_size = (flg & FLG_C_SIZE) != 0;
+    let has_content_checksum = (flg & FLG_C_CHECKSUM) != 0;
+
+    let mut src_pos: usize = 6;
+    let mut expected_content_size: u64 = 0;
+
+    if has_content_size {
+        if src_len - src_pos < 9 {
+            return Err(FrameError::UnexpectedEof);
+        }
+        expected_content_size = read_u64_le(src, src_pos);
+        src_pos += 8;
+    }
+
+    if src_pos >= src_len {
+        return Err(FrameError::UnexpectedEof);
+    }
+    let expected_hc = header_checksum(&src[4..src_pos]);
+    if src[src_pos] != expected_hc {
+        return Err(FrameError::HeaderChecksumMismatch);
+    }
+    src_pos += 1;
+
+    let mut dst_pos: usize = 0;
+    let mut content_hasher = Xxh32::new(0);
+    let mut finished = false;
+
+    'decode_blocks: while !finished {
+        if src_len - src_pos < 4 {
+            return Err(FrameError::UnexpectedEof);
+        }
+        let blk_hdr = read_u32_le(src, src_pos);
+        src_pos += 4;
+
+        if blk_hdr == 0 {
+            finished = true;
+        } else {
+            let is_uncompressed = (blk_hdr & BLOCK_UNCOMPRESSED_FLAG) != 0;
+            let block_size = (blk_hdr & BLOCK_SIZE_MASK) as usize;
+            if block_size > block_max {
+                return Err(FrameError::BlockTooLarge);
+            }
+            if block_size > src_len - src_pos {
+                return Err(FrameError::UnexpectedEof);
+            }
+
+            let blk_end = src_pos + block_size;
+            if has_block_checksum {
+                if src_len - blk_end < 4 {
+                    return Err(FrameError::UnexpectedEof);
+                }
+                let expected_bchk = read_u32_le(src, blk_end);
+                let actual_bchk = xxh32(&src[src_pos..blk_end], 0);
+                if actual_bchk != expected_bchk {
+                    return Err(FrameError::BlockChecksumMismatch);
+                }
+            }
+
+            let written: usize = if is_uncompressed {
+                if block_size > dst_len - dst_pos {
+                    return Err(FrameError::OutputTooSmall);
+                }
+                let mut i: usize = 0;
+                'copy_raw: while i < block_size {
+                    dst[dst_pos + i] = src[src_pos + i];
+                    i += 1;
+                }
+                block_size
+            } else {
+                let rem_dst = dst_len - dst_pos;
+                let cap = if rem_dst < block_max { rem_dst } else { block_max };
+                match block_decompress(&src[src_pos..blk_end], &mut dst[dst_pos..dst_pos + cap]) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        if e == Lz4Error::OutputTooSmall {
+                            if rem_dst < block_max {
+                                return Err(FrameError::OutputTooSmall);
+                            } else {
+                                return Err(FrameError::BlockTooLarge);
+                            }
+                        } else {
+                            return Err(FrameError::CorruptedBlock);
+                        }
+                    }
+                }
+            };
+
+            if has_content_checksum {
+                content_hasher.update(&dst[dst_pos..dst_pos + written]);
+            }
+
+            dst_pos += written;
+            src_pos = if has_block_checksum { blk_end + 4 } else { blk_end };
+        }
+    }
+
+    if has_content_checksum {
+        if src_len - src_pos < 4 {
+            return Err(FrameError::UnexpectedEof);
+        }
+        let expected_cchk = read_u32_le(src, src_pos);
+        let actual_cchk = content_hasher.digest();
+        if actual_cchk != expected_cchk {
+            return Err(FrameError::ContentChecksumMismatch);
+        }
+        src_pos += 4;
+    }
+
+    if has_content_size && (dst_pos as u64) != expected_content_size {
+        return Err(FrameError::ContentSizeMismatch);
+    }
+
+    if src_pos != src_len {
+        return Err(FrameError::TrailingData);
+    }
+
+    Ok(dst_pos)
+}
+
+#[test]
+#[partial]
+fn test_frame_format_vectors_and_options() {
+    use std::vec::Vec;
+
+    // Empty frame with default liblz4 options (B.Indep=1, no checksums, 64K):
+    // exact reference output: 04 22 4d 18 60 40 82 00 00 00 00
+    let opts_min = FrameOptions {
+        block_max_size_id: BLOCK_SIZE_64K,
+        block_checksum: false,
+        content_checksum: false,
+        content_size: false,
+    };
+    let mut buf = [0u8; 64];
+    let n0 = match compress_frame(b"", &mut buf, &opts_min) {
+        Ok(n) => n,
+        Err(_) => {
+            assert!(false);
+            0
+        }
+    };
+    assert!(n0 == 11);
+    assert!(buf[0..11] == [0x04, 0x22, 0x4D, 0x18, 0x60, 0x40, 0x82, 0x00, 0x00, 0x00, 0x00]);
+    let mut dec0 = [0u8; 16];
+    assert!(decompress_frame(&buf[0..11], &mut dec0) == Ok(0));
+
+    // Multi-block frame (> 64 KiB -> 3 blocks) with ALL checksums and content size enabled
+    let opts_full = FrameOptions {
+        block_max_size_id: BLOCK_SIZE_64K,
+        block_checksum: true,
+        content_checksum: true,
+        content_size: true,
+    };
+    let total_len: usize = 150_000;
+    let mut raw = Vec::new();
+    let mut i: usize = 0;
+    while i < total_len {
+        // Mix compressible runs and varying bytes across block boundaries
+        let b = if (i / 1000) % 2 == 0 {
+            b"the quick brown fox jumps over the lazy dog "[i % 44]
+        } else {
+            ((i * 131 + 17) & 0xff) as u8
+        };
+        raw.push(b);
+        i += 1;
+    }
+
+    let bound = match frame_compress_bound(total_len, &opts_full) {
+        Some(b) => b,
+        None => {
+            assert!(false);
+            0
+        }
+    };
+    let mut comp = Vec::new();
+    i = 0;
+    while i < bound {
+        comp.push(0u8);
+        i += 1;
+    }
+
+    let flen = match compress_frame(raw.as_slice(), comp.as_mut_slice(), &opts_full) {
+        Ok(n) => n,
+        Err(_) => {
+            assert!(false);
+            0
+        }
+    };
+    assert!(flen > 20 && flen < total_len && flen <= comp.len());
+
+    let mut out = Vec::new();
+    i = 0;
+    while i < total_len {
+        out.push(0u8);
+        i += 1;
+    }
+    let dlen = decompress_frame(&comp.as_slice()[0..flen], out.as_mut_slice());
+    assert!(dlen == Ok(total_len));
+    assert!(out.as_slice() == raw.as_slice());
+
+    // Tamper header checksum -> HeaderChecksumMismatch
+    comp[14] ^= 0x01;
+    assert!(decompress_frame(&comp.as_slice()[0..flen], out.as_mut_slice()) == Err(FrameError::HeaderChecksumMismatch));
+    comp[14] ^= 0x01;
+
+    // Tamper content checksum -> ContentChecksumMismatch
+    comp[flen - 1] ^= 0x80;
+    assert!(decompress_frame(&comp.as_slice()[0..flen], out.as_mut_slice()) == Err(FrameError::ContentChecksumMismatch));
+    comp[flen - 1] ^= 0x80;
+
+    // Tamper block payload -> BlockChecksumMismatch
+    comp[20] ^= 0x40;
+    assert!(decompress_frame(&comp.as_slice()[0..flen], out.as_mut_slice()) == Err(FrameError::BlockChecksumMismatch));
+    comp[20] ^= 0x40;
+
+    // Trailing garbage byte -> TrailingData
+    let mut trailing = Vec::new();
+    i = 0;
+    while i < flen {
+        trailing.push(comp[i]);
+        i += 1;
+    }
+    trailing.push(0x00);
+    assert!(decompress_frame(trailing.as_slice(), out.as_mut_slice()) == Err(FrameError::TrailingData));
+
+    // Output too small -> OutputTooSmall
+    let mut tiny = [0u8; 32];
+    assert!(decompress_frame(&comp.as_slice()[0..flen], &mut tiny) == Err(FrameError::OutputTooSmall));
+}
+
+#[test]
+#[partial]
+fn test_frame_header_validation() {
+    let mut out = [0u8; 64];
+
+    // Too short
+    assert!(decompress_frame(&[0x04, 0x22, 0x4D, 0x18, 0x60], &mut out) == Err(FrameError::UnexpectedEof));
+
+    // Wrong magic
+    assert!(decompress_frame(&[0x00, 0x22, 0x4D, 0x18, 0x60, 0x40, 0x82], &mut out) == Err(FrameError::InvalidMagic));
+
+    // Wrong version (00 instead of 01)
+    assert!(decompress_frame(&[0x04, 0x22, 0x4D, 0x18, 0x20, 0x40, 0x00], &mut out) == Err(FrameError::InvalidHeader));
+
+    // Reserved FLG bit set
+    assert!(decompress_frame(&[0x04, 0x22, 0x4D, 0x18, 0x62, 0x40, 0x00], &mut out) == Err(FrameError::InvalidHeader));
+
+    // Reserved BD bit set
+    assert!(decompress_frame(&[0x04, 0x22, 0x4D, 0x18, 0x60, 0x41, 0x00], &mut out) == Err(FrameError::InvalidHeader));
+
+    // Invalid block size ID (3)
+    assert!(decompress_frame(&[0x04, 0x22, 0x4D, 0x18, 0x60, 0x30, 0x00], &mut out) == Err(FrameError::InvalidHeader));
+
+    // Dependent blocks (B.Indep = 0)
+    assert!(decompress_frame(&[0x04, 0x22, 0x4D, 0x18, 0x40, 0x40, 0x00], &mut out) == Err(FrameError::UnsupportedFeature));
+
+    // DictID flag set
+    assert!(decompress_frame(&[0x04, 0x22, 0x4D, 0x18, 0x61, 0x40, 0x00], &mut out) == Err(FrameError::UnsupportedFeature));
+
+    // Bound overflow rejection
+    let opts = FrameOptions::default_options();
+    assert!(frame_compress_bound(MAX_FRAME_INPUT_SIZE + 1, &opts) == None);
+}
