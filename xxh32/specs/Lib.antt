@@ -1,0 +1,50 @@
+-- Formal specification for xxHash32 (XXH32) checksums used by LZ4 frames.
+
+from Prim.Native.Nat use bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use rotate_left
+from std.Path use ◌≡◌
+
+abbrev pub PRIME32_1 : ℕ
+PRIME32_1 = 2654435761
+
+abbrev pub PRIME32_2 : ℕ
+PRIME32_2 = 2246822519
+
+abbrev pub PRIME32_3 : ℕ
+PRIME32_3 = 3266489917
+
+abbrev pub PRIME32_4 : ℕ
+PRIME32_4 = 668265263
+
+abbrev pub PRIME32_5 : ℕ
+PRIME32_5 = 374761393
+
+abbrev pub u32_mod : ℕ → ℕ
+u32_mod x = x % 2 ^ 32
+
+abbrev pub u32_add : ℕ → ℕ → ℕ
+u32_add a b = u32_mod (a + b)
+
+abbrev pub u32_mul : ℕ → ℕ → ℕ
+u32_mul a b = u32_mod (a * b)
+
+abbrev pub rotl32 : ℕ → ℕ → ℕ
+rotl32 x n = rotate_left 32 x n
+
+abbrev pub round_spec : ℕ → ℕ → ℕ
+round_spec acc lane =
+    u32_mul (rotl32 (u32_add acc (u32_mul lane PRIME32_2)) 13) PRIME32_1
+
+abbrev pub avalanche_spec : ℕ → ℕ
+avalanche_spec h0 =
+    let h1 = bit_xor h0 (h0 / 2 ^ 15) in
+    let h2 = u32_mul h1 PRIME32_2 in
+    let h3 = bit_xor h2 (h2 / 2 ^ 13) in
+    let h4 = u32_mul h3 PRIME32_3 in
+    bit_xor h4 (h4 / 2 ^ 16)
+
+abbrev pub header_checksum_spec : ℕ → ℕ
+header_checksum_spec h = (h / 256) % 256
+
+pub header_checksum_bound : (h : ℕ) → header_checksum_spec h < 256
+header_checksum_bound h = omega

@@ -1,0 +1,58 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.lz4_xxh32.crate.given use
+    impl-Xxh32-digest-given, impl-Xxh32-update-given, xxh32-given
+from native.List use length
+from std.Path use ◌≡◌
+
+abbrev pub xxh32 {𝓁} : xxh32-given {𝓁, _}
+xxh32 = record {
+  stripes = λ now. now.pos ≤ now.len;
+  stripes-measure = λ now. now.len - now.pos;
+  words = λ now. now.pos ≤ now.len;
+  words-measure = λ now. now.len - now.pos;
+  bytes = λ now. now.pos ≤ now.len;
+  bytes-measure = λ now. now.len - now.pos;
+}
+
+abbrev pub impl-Xxh32-update {𝓁} : impl-Xxh32-update-given {𝓁, _}
+impl-Xxh32-update = record {
+  copy_small = λ now.
+      (now.i ≤ now.len)
+      × (now.self.old.buf_len + now.len < 16)
+      × (length now.self.old.buf ≡ 16);
+  copy_small-measure = λ now. now.len - now.i;
+  fill_buf = λ now.
+      (now.j ≤ now.need)
+      × (now.self.old.buf_len + now.need ≡ 16)
+      × (now.need ≤ now.len)
+      × (length now.self.old.buf ≡ 16);
+  fill_buf-measure = λ now. now.need - now.j;
+  stripes = λ now.
+      (now.pos ≤ now.len)
+      × (now.self.old.buf_len ≡ 0)
+      × (length now.self.old.buf ≡ 16);
+  stripes-measure = λ now. now.len - now.pos;
+  tail = λ now.
+      (now.m ≤ now.rem)
+      × (now.rem < 16)
+      × (now.pos + now.rem ≡ now.len)
+      × (length now.self.old.buf ≡ 16);
+  tail-measure = λ now. now.rem - now.m;
+}
+
+abbrev pub impl-Xxh32-digest {𝓁} : impl-Xxh32-digest-given {𝓁, _}
+impl-Xxh32-digest = record {
+  words = λ now.
+      (now.pos ≤ now.self.now.buf_len)
+      × (now.self.now.buf_len < 16)
+      × (length now.self.now.buf ≡ 16);
+  words-measure = λ now. now.self.buf_len - now.pos;
+  bytes = λ now.
+      (now.pos ≤ now.self.now.buf_len)
+      × (now.self.now.buf_len < 16)
+      × (length now.self.now.buf ≡ 16);
+  bytes-measure = λ now. now.self.buf_len - now.pos;
+}

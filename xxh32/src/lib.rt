@@ -1,0 +1,321 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Official xxHash32 (XXH32) checksum implementation (one-shot and streaming).
+
+pub const PRIME32_1: u32 = 0x9E37_79B1;
+pub const PRIME32_2: u32 = 0x85EB_CA77;
+pub const PRIME32_3: u32 = 0xC2B2_AE3D;
+pub const PRIME32_4: u32 = 0x27D4_EB2F;
+pub const PRIME32_5: u32 = 0x1656_67B1;
+
+#[inline]
+fn read_u32_le(src: &[u8], off: usize) -> u32
+    requires { off + 4 ≤ length src.now }
+{
+    u32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]])
+}
+
+#[inline]
+pub fn round(acc: u32, lane: u32) -> u32
+    ensures { result ≡ specs.round_spec acc lane }
+{
+    acc.wrapping_add(lane.wrapping_mul(PRIME32_2))
+        .rotate_left(13)
+        .wrapping_mul(PRIME32_1)
+}
+
+#[inline]
+pub fn avalanche(mut h: u32) -> u32
+    ensures { result ≡ specs.avalanche_spec h }
+{
+    h ^= h >> 15;
+    h = h.wrapping_mul(PRIME32_2);
+    h ^= h >> 13;
+    h = h.wrapping_mul(PRIME32_3);
+    h ^= h >> 16;
+    h
+}
+
+/// Computes the one-shot XXH32 checksum of `input` with `seed`.
+pub fn xxh32(input: &[u8], seed: u32) -> u32 {
+    let len = input.len();
+    let mut pos: usize = 0;
+
+    let mut h32: u32 = if len >= 16 {
+        let mut v1 = seed.wrapping_add(PRIME32_1).wrapping_add(PRIME32_2);
+        let mut v2 = seed.wrapping_add(PRIME32_2);
+        let mut v3 = seed;
+        let mut v4 = seed.wrapping_sub(PRIME32_1);
+
+        'stripes: while len - pos >= 16 {
+            v1 = round(v1, read_u32_le(input, pos));
+            v2 = round(v2, read_u32_le(input, pos + 4));
+            v3 = round(v3, read_u32_le(input, pos + 8));
+            v4 = round(v4, read_u32_le(input, pos + 12));
+            pos += 16;
+        }
+
+        v1.rotate_left(1)
+            .wrapping_add(v2.rotate_left(7))
+            .wrapping_add(v3.rotate_left(12))
+            .wrapping_add(v4.rotate_left(18))
+    } else {
+        seed.wrapping_add(PRIME32_5)
+    };
+
+    h32 = h32.wrapping_add((len & 0xffff_ffff) as u32);
+
+    'words: while len - pos >= 4 {
+        let lane = read_u32_le(input, pos);
+        h32 = h32
+            .wrapping_add(lane.wrapping_mul(PRIME32_3))
+            .rotate_left(17)
+            .wrapping_mul(PRIME32_4);
+        pos += 4;
+    }
+
+    'bytes: while pos < len {
+        let byte = input[pos] as u32;
+        h32 = h32
+            .wrapping_add(byte.wrapping_mul(PRIME32_5))
+            .rotate_left(11)
+            .wrapping_mul(PRIME32_1);
+        pos += 1;
+    }
+
+    avalanche(h32)
+}
+
+/// Computes the LZ4 frame header checksum byte: `(XXH32(descriptor, 0) >> 8) & 0xFF`.
+#[inline]
+pub fn header_checksum(descriptor: &[u8]) -> u8 {
+    ((xxh32(descriptor, 0) >> 8) & 0xff) as u8
+}
+
+/// Streaming zero-allocation XXH32 hasher.
+#[derive(Drop)]
+pub struct Xxh32 {
+    seed: u32,
+    v1: u32,
+    v2: u32,
+    v3: u32,
+    v4: u32,
+    total_len: u32,
+    large_len: bool,
+    buf: [u8; 16],
+    pub buf_len: usize,
+}
+
+impl Xxh32 {
+    /// Creates a new streaming XXH32 state initialized with `seed`.
+    pub fn new(seed: u32) -> Xxh32
+        ensures { (result.buf_len ≡ 0) × (result.buf_len < 16) }
+    {
+        Xxh32 {
+            seed,
+            v1: seed.wrapping_add(PRIME32_1).wrapping_add(PRIME32_2),
+            v2: seed.wrapping_add(PRIME32_2),
+            v3: seed,
+            v4: seed.wrapping_sub(PRIME32_1),
+            total_len: 0,
+            large_len: false,
+            buf: [0u8; 16],
+            buf_len: 0,
+        }
+    }
+
+    /// Resets the streaming hasher to a fresh `seed`.
+    pub fn reset(&mut self, seed: u32)
+        ensures { (self.new.buf_len ≡ 0) × (self.new.buf_len < 16) }
+    {
+        self.seed = seed;
+        self.v1 = seed.wrapping_add(PRIME32_1).wrapping_add(PRIME32_2);
+        self.v2 = seed.wrapping_add(PRIME32_2);
+        self.v3 = seed;
+        self.v4 = seed.wrapping_sub(PRIME32_1);
+        self.total_len = 0;
+        self.large_len = false;
+        self.buf = [0u8; 16];
+        self.buf_len = 0;
+    }
+
+    /// Feeds `input` bytes into the streaming XXH32 state.
+    pub fn update(&mut self, input: &[u8])
+        requires { self.old.buf_len < 16 }
+        ensures { self.new.buf_len < 16 }
+    {
+        let len = input.len();
+        self.total_len = self.total_len.wrapping_add((len & 0xffff_ffff) as u32);
+        if len >= 16 || self.buf_len + len >= 16 {
+            self.large_len = true;
+        }
+
+        if self.buf_len + len < 16 {
+            let mut i: usize = 0;
+            'copy_small: while i < len {
+                self.buf[self.buf_len + i] = input[i];
+                i += 1;
+            }
+            self.buf_len += len;
+            return;
+        }
+
+        let mut pos: usize = 0;
+        if self.buf_len > 0 {
+            let need = 16 - self.buf_len;
+            let mut j: usize = 0;
+            'fill_buf: while j < need {
+                self.buf[self.buf_len + j] = input[j];
+                j += 1;
+            }
+            let s = self.buf.as_slice();
+            self.v1 = round(self.v1, read_u32_le(s, 0));
+            self.v2 = round(self.v2, read_u32_le(s, 4));
+            self.v3 = round(self.v3, read_u32_le(s, 8));
+            self.v4 = round(self.v4, read_u32_le(s, 12));
+            self.buf_len = 0;
+            pos = need;
+        }
+
+        'stripes: while len - pos >= 16 {
+            self.v1 = round(self.v1, read_u32_le(input, pos));
+            self.v2 = round(self.v2, read_u32_le(input, pos + 4));
+            self.v3 = round(self.v3, read_u32_le(input, pos + 8));
+            self.v4 = round(self.v4, read_u32_le(input, pos + 12));
+            pos += 16;
+        }
+
+        let rem = len - pos;
+        let mut m: usize = 0;
+        'tail: while m < rem {
+            self.buf[m] = input[pos + m];
+            m += 1;
+        }
+        self.buf_len = rem;
+    }
+
+    /// Computes the current XXH32 digest without mutating state.
+    pub fn digest(&self) -> u32
+        requires { self.now.buf_len < 16 }
+    {
+        let mut h32: u32 = if self.large_len {
+            self.v1
+                .rotate_left(1)
+                .wrapping_add(self.v2.rotate_left(7))
+                .wrapping_add(self.v3.rotate_left(12))
+                .wrapping_add(self.v4.rotate_left(18))
+        } else {
+            self.seed.wrapping_add(PRIME32_5)
+        };
+
+        h32 = h32.wrapping_add(self.total_len);
+
+        let s = self.buf.as_slice();
+        let blen = self.buf_len;
+        let mut pos: usize = 0;
+
+        'words: while blen - pos >= 4 {
+            let lane = read_u32_le(s, pos);
+            h32 = h32
+                .wrapping_add(lane.wrapping_mul(PRIME32_3))
+                .rotate_left(17)
+                .wrapping_mul(PRIME32_4);
+            pos += 4;
+        }
+
+        'bytes: while pos < blen {
+            let byte = s[pos] as u32;
+            h32 = h32
+                .wrapping_add(byte.wrapping_mul(PRIME32_5))
+                .rotate_left(11)
+                .wrapping_mul(PRIME32_1);
+            pos += 1;
+        }
+
+        avalanche(h32)
+    }
+}
+
+#[test]
+#[partial]
+fn test_xxh32_official_vectors() {
+    let prime64_1: u64 = 0x9E37_79B1_85EB_CA87;
+    let mut sanity = [0u8; 256];
+    let mut state: u64 = PRIME32_1 as u64;
+    let mut i: usize = 0;
+    while i < 256 {
+        sanity[i] = (state >> 56) as u8;
+        state = state.wrapping_mul(prime64_1);
+        i += 1;
+    }
+
+    assert!(xxh32(b"", 0) == 0x02CC_5D05);
+    assert!(xxh32(b"", PRIME32_1) == 0x36B7_8AE7);
+
+    assert!(xxh32(&sanity[0..1], 0) == 0xCF65_B03E);
+    assert!(xxh32(&sanity[0..1], PRIME32_1) == 0xB454_5AA4);
+
+    assert!(xxh32(&sanity[0..4], 0) == 0xA495_7822);
+    assert!(xxh32(&sanity[0..4], PRIME32_1) == 0xA445_3CBA);
+
+    assert!(xxh32(&sanity[0..14], 0) == 0xB4ED_F2AC);
+    assert!(xxh32(&sanity[0..14], PRIME32_1) == 0x411B_08E6);
+
+    assert!(xxh32(&sanity[0..15], 0) == 0x4E5F_4C87);
+    assert!(xxh32(&sanity[0..15], PRIME32_1) == 0xDEAB_D090);
+
+    assert!(xxh32(&sanity[0..16], 0) == 0xA1D5_C94B);
+    assert!(xxh32(&sanity[0..16], PRIME32_1) == 0xDDF2_352D);
+
+    assert!(xxh32(&sanity[0..17], 0) == 0xA7A2_A956);
+    assert!(xxh32(&sanity[0..17], PRIME32_1) == 0x61A8_2E85);
+
+    assert!(xxh32(&sanity[0..101], 0) == 0xFB70_AEB1);
+    assert!(xxh32(&sanity[0..101], PRIME32_1) == 0xFCD8_7E0D);
+
+    assert!(xxh32(&sanity[0..222], 0) == 0xF5BD_B5BE);
+    assert!(xxh32(&sanity[0..222], PRIME32_1) == 0xE95E_0A6B);
+
+    // LZ4 frame header descriptor example: FLG=0x64 (v01, B.Indep, C.Checksum), BD=0x40 (64KB)
+    assert!(header_checksum(&[0x64, 0x40]) == 0xA7);
+}
+
+#[test]
+#[partial]
+fn test_xxh32_streaming_matches_oneshot() {
+    let mut data = [0u8; 137];
+    let mut i: usize = 0;
+    while i < 137 {
+        data[i] = ((i * 73 + 19) & 0xff) as u8;
+        i += 1;
+    }
+
+    let expected_0 = xxh32(&data, 0);
+    let expected_s = xxh32(&data, PRIME32_1);
+
+    // Feed 1 byte at a time
+    let mut h1 = Xxh32::new(0);
+    i = 0;
+    while i < 137 {
+        assert!(h1.buf_len < 16);
+        h1.update(&data[i..i + 1]);
+        i += 1;
+    }
+    assert!(h1.buf_len < 16);
+    assert!(h1.digest() == expected_0);
+
+    // Feed irregular chunks: 3, 13, 1, 32, 15, 73
+    let mut h2 = Xxh32::new(PRIME32_1);
+    h2.update(&data[0..3]);
+    h2.update(&data[3..16]);
+    h2.update(&data[16..17]);
+    h2.update(&data[17..49]);
+    h2.update(&data[49..64]);
+    h2.update(&data[64..137]);
+    assert!(h2.digest() == expected_s);
+
+    // Reset and verify empty digest
+    h2.reset(0);
+    assert!(h2.digest() == 0x02CC_5D05);
+}
